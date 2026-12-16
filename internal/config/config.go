@@ -177,19 +177,41 @@ func (m *Manager) Save() error {
 	return m.saveLocked()
 }
 
+// saveLocked writes the config to a fresh 0600 temp file in the same directory, fsyncs it and renames it over the target; the caller holds mu.
 func (m *Manager) saveLocked() error {
-	if err := os.MkdirAll(filepath.Dir(m.path), 0o750); err != nil {
+	dir := filepath.Dir(m.path)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(m.cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := m.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// CreateTemp always creates a new 0600 file, so a stale world-readable temp can never leak its mode onto the config.
+	f, err := os.CreateTemp(dir, filepath.Base(m.path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, m.path)
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, m.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func applyEnvOverrides(cfg *Config) {

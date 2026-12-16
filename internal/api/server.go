@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"io/fs"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -100,29 +102,50 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Optional API auth if Password is set (token header or same-origin UI).
 	if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" {
 		cfg := s.cfgMgr.Get()
-		if cfg.Password != "" {
-			auth := r.Header.Get("Authorization")
-			qToken := r.URL.Query().Get("token")
-			expected := "Bearer " + cfg.APIToken
-			if auth != expected && qToken != cfg.APIToken {
-				writeError(w, http.StatusUnauthorized, "unauthorized")
-				return
-			}
+		if cfg.Password != "" && !tokenMatches(r, cfg.APIToken) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
 		}
 	}
 	s.mux.ServeHTTP(w, r)
 }
 
-// ListenAndServe starts the HTTP server and shuts it down gracefully when ctx is canceled.
+// tokenMatches reports whether r carries token as a Bearer header or ?token= value, comparing in constant time; an empty token never matches.
+func tokenMatches(r *http.Request, token string) bool {
+	if token == "" {
+		return false
+	}
+	want := []byte(token)
+	if auth, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok &&
+		subtle.ConstantTimeCompare([]byte(auth), want) == 1 {
+		return true
+	}
+	q := r.URL.Query().Get("token")
+	return q != "" && subtle.ConstantTimeCompare([]byte(q), want) == 1
+}
+
+// ListenAndServe listens on addr and serves until ctx is canceled, then shuts down gracefully.
 func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return s.Serve(ctx, ln)
+}
+
+// Serve serves on ln until ctx is canceled; shutdown closes open SSE streams so it does not wait out the drain timeout.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{
-		Addr:              addr,
 		Handler:           s,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if s.broker != nil {
+		srv.RegisterOnShutdown(s.broker.Close)
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
 		close(errCh)

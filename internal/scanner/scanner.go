@@ -283,23 +283,33 @@ func (e *Engine) reconcile(ctx context.Context, cfg config.Config, now time.Time
 		return 0, err
 	}
 	count := 0
-	save := func(d model.Device, events []model.EventType, oldIP string) error {
+	var vendorLookup func(string) string
+	if e.oui != nil {
+		vendorLookup = e.oui.Lookup
+	}
+
+	apply := func(tr PresenceTransition) error {
+		if !tr.Changed {
+			return nil
+		}
+		d := tr.Device
 		if err := e.store.UpsertDevice(ctx, d); err != nil {
 			return err
 		}
-		for _, kind := range events {
+		switch tr.SessionAction {
+		case SessionOpen:
+			if err := e.store.OpenSession(ctx, d.MAC, d.LastIP, now); err != nil {
+				return err
+			}
+		case SessionClose:
+			if err := e.store.CloseOpenSession(ctx, d.MAC, now); err != nil {
+				return err
+			}
+		}
+		for _, kind := range tr.Events {
 			ev := model.Event{MAC: d.MAC, IP: d.LastIP, DeviceName: d.DisplayName(), Timestamp: now, Type: kind}
-			switch kind {
-			case model.EventNewDevice, model.EventConnected:
-				if err := e.store.OpenSession(ctx, d.MAC, d.LastIP, now); err != nil {
-					return err
-				}
-			case model.EventDisconnected:
-				if err := e.store.CloseOpenSession(ctx, d.MAC, now); err != nil {
-					return err
-				}
-			case model.EventIPChanged:
-				ev.Details = oldIP + " -> " + d.LastIP
+			if kind == model.EventIPChanged {
+				ev.Details = tr.OldIP + " -> " + d.LastIP
 			}
 			id, err := e.store.InsertEvent(ctx, ev)
 			if err != nil {
@@ -313,74 +323,39 @@ func (e *Engine) reconcile(ctx context.Context, cfg config.Config, now time.Time
 		}
 		return nil
 	}
+
 	for mac, o := range seen {
 		d, exists := devices[mac]
-		if d.IsArchived {
-			continue
-		}
-		oldIP := d.LastIP
-		var events []model.EventType
-		if !exists {
-			d = model.Device{MAC: mac, FirstSeen: now, IsNew: true, IsRandomMAC: model.IsLocallyAdministeredMAC(mac), AlertEvents: true}
-			events = append(events, model.EventNewDevice)
-		} else if d.Status != model.StatusOnline {
-			events = append(events, model.EventConnected)
-		}
-		if o.IP != "" {
-			if oldIP != "" && oldIP != o.IP {
-				events = append(events, model.EventIPChanged)
-				d.HostnameDNS = ""
-			}
-			d.LastIP = o.IP
-			if name := dnsNames[o.IP]; name != "" {
-				d.HostnameDNS = name
-			}
-			if name := mdnsNames[o.IP]; name != "" {
-				d.HostnameMDNS = name
-			}
-			if name := nbnsNames[o.IP]; name != "" {
-				d.HostnameNBNS = name
-			}
-		}
-		if o.IPv6 != "" {
-			d.IPv6 = o.IPv6
-		}
-		if o.Hostname != "" {
-			d.Name = o.Hostname
-		}
-		if o.Vendor != "" {
-			d.Vendor = o.Vendor
-		}
-		if d.Vendor == "" && e.oui != nil {
-			d.Vendor = e.oui.Lookup(mac)
-		}
-		d.Interface, d.Source = o.Interface, o.Source
-		d.LastSeen, d.Status, d.MissedScans = now, model.StatusOnline, 0
-		if err := save(d, events, oldIP); err != nil {
+		tr := TransitionPresence(d, exists, PresenceInput{
+			Trigger:           TriggerObserved,
+			Now:               now,
+			Observation:       o,
+			HostnameDNS:       dnsNames[o.IP],
+			HostnameMDNS:      mdnsNames[o.IP],
+			HostnameNBNS:      nbnsNames[o.IP],
+			LookupVendor:      vendorLookup,
+			OfflineGraceScans: cfg.OfflineGraceScans,
+			SleepWakeGuarded:  guard,
+		})
+		if err := apply(tr); err != nil {
 			return count, err
 		}
 	}
-	if guard {
-		return count, nil
-	}
+
 	for mac, d := range devices {
-		if _, ok := seen[mac]; ok || d.IsArchived || d.Status != model.StatusOnline {
+		if _, ok := seen[mac]; ok {
 			continue
 		}
 		if (d.Interface != "" && !scope[d.Interface]) || !inScope(prefixes, d.LastIP, d.IPv6) {
 			continue
 		}
-		d.MissedScans++
-		var events []model.EventType
-		if d.MissedScans >= cfg.OfflineGraceScans {
-			d.Status = model.StatusOffline
-			events = append(events, model.EventDisconnected)
-			if d.AlertDown {
-				d.Status = model.StatusDown
-				events = append(events, model.EventDeviceDown)
-			}
-		}
-		if err := save(d, events, ""); err != nil {
+		tr := TransitionPresence(d, true, PresenceInput{
+			Trigger:           TriggerMissed,
+			Now:               now,
+			OfflineGraceScans: cfg.OfflineGraceScans,
+			SleepWakeGuarded:  guard,
+		})
+		if err := apply(tr); err != nil {
 			return count, err
 		}
 	}

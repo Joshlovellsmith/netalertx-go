@@ -1,7 +1,8 @@
 APP := netalertx
 BIN_DIR := bin
 
-.PHONY: all build build-darwin-arm64 build-darwin-amd64 build-linux test vet clean
+.PHONY: all build build-darwin-arm64 build-darwin-amd64 build-linux test vet clean \
+	format-check verify-fast fuzz ui-smoke verify
 
 all: test build
 
@@ -26,6 +27,32 @@ test:
 
 vet:
 	go vet ./...
+
+format-check:
+	@files=$$(gofmt -l .) || exit $$?; \
+	if [ -n "$$files" ]; then \
+		printf 'Go files need gofmt:\n%s\n' "$$files" >&2; \
+		exit 1; \
+	fi
+
+verify-fast: format-check vet test
+	node --check internal/web/static/app.js
+
+fuzz:
+	@set -eu; \
+	packages=$$(go list ./internal/scanner/...); \
+	for package in $$packages; do \
+		tests=$$(go test "$$package" -list '^Fuzz'); \
+		targets=$$(printf '%s\n' "$$tests" | sed -n '/^Fuzz[[:alnum:]_]*$$/p'); \
+		for target in $$targets; do \
+			go test "$$package" -run '^$$' -fuzz "^$$target\$$" -fuzztime 5s; \
+		done; \
+	done
+
+ui-smoke: build
+	node scripts/ui-smoke.mjs
+
+verify: verify-fast build-darwin-arm64 build-linux ui-smoke
 
 clean:
 	rm -rf $(BIN_DIR)

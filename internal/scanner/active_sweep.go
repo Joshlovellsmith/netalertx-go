@@ -9,13 +9,23 @@ import (
 )
 
 const (
-	maxSweepHostsPerCIDR = 1024
-	sweepWorkers         = 64
+	maxSweepHostsPerCIDR = 512
+	maxSweepTotalHosts   = 1024
+	sweepWorkers         = 32
+	maxSweepDuration     = 10 * time.Second
 )
 
-// SweepSubnets sends lightweight probes across local IPv4 CIDRs so the OS kernel
-// populates its ARP neighbor cache without requiring root or /dev/bpf* access.
-func SweepSubnets(ctx context.Context, cidrs []string) error {
+// isPrivateLANAddr returns true only for RFC 1918 private IPv4 addresses.
+// This prevents accidental active sweeping of public internet or carrier ranges.
+func isPrivateLANAddr(addr netip.Addr) bool {
+	if !addr.Is4() || addr.IsLoopback() || addr.IsMulticast() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() {
+		return false
+	}
+	return addr.IsPrivate()
+}
+
+// collectSweepTargets expands allowed private IPv4 CIDRs into a strictly bounded host list.
+func collectSweepTargets(cidrs []string) []netip.Addr {
 	var ips []netip.Addr
 	seen := make(map[netip.Addr]struct{})
 	for _, raw := range cidrs {
@@ -23,16 +33,22 @@ func SweepSubnets(ctx context.Context, cidrs []string) error {
 		if err != nil || !p.Addr().Is4() {
 			continue
 		}
-		// Clamp huge subnets (e.g., /16) to the local /24 around the interface IP.
-		if p.Bits() < 22 {
+		if !isPrivateLANAddr(p.Addr()) {
+			continue
+		}
+		// Clamp huge subnets (e.g., /16 or /8) to the local /24 around the interface IP.
+		if p.Bits() < 23 {
 			p = netip.PrefixFrom(p.Addr(), 24)
 		}
 		p = p.Masked()
 		count := 0
-		for addr := p.Addr().Next(); p.Contains(addr) && count < maxSweepHostsPerCIDR; addr = addr.Next() {
+		for addr := p.Addr().Next(); p.Contains(addr) && count < maxSweepHostsPerCIDR && len(ips) < maxSweepTotalHosts; addr = addr.Next() {
 			// Skip broadcast address of the prefix.
 			if !p.Contains(addr.Next()) {
 				break
+			}
+			if !isPrivateLANAddr(addr) {
+				continue
 			}
 			if _, ok := seen[addr]; !ok {
 				seen[addr] = struct{}{}
@@ -41,9 +57,19 @@ func SweepSubnets(ctx context.Context, cidrs []string) error {
 			}
 		}
 	}
+	return ips
+}
+
+// SweepSubnets sends lightweight probes across local RFC 1918 IPv4 CIDRs so the OS kernel
+// populates its ARP neighbor cache without requiring root or /dev/bpf* access.
+func SweepSubnets(ctx context.Context, cidrs []string) error {
+	ips := collectSweepTargets(cidrs)
 	if len(ips) == 0 {
 		return nil
 	}
+
+	sweepCtx, cancel := context.WithTimeout(ctx, maxSweepDuration)
+	defer cancel()
 
 	jobs := make(chan netip.Addr, len(ips))
 	for _, ip := range ips {
@@ -57,9 +83,9 @@ func SweepSubnets(ctx context.Context, cidrs []string) error {
 	for range workers {
 		go func() {
 			defer wg.Done()
-			dialer := net.Dialer{Timeout: 120 * time.Millisecond}
+			dialer := net.Dialer{Timeout: 100 * time.Millisecond}
 			for addr := range jobs {
-				if ctx.Err() != nil {
+				if sweepCtx.Err() != nil {
 					return
 				}
 				ipStr := addr.String()
@@ -70,10 +96,10 @@ func SweepSubnets(ctx context.Context, cidrs []string) error {
 				}
 				// 2. Quick TCP probe on port 80/443/62078 (iOS lockdownd) wakes sleeping devices.
 				for _, port := range []string{"80", "443", "62078"} {
-					if ctx.Err() != nil {
+					if sweepCtx.Err() != nil {
 						return
 					}
-					c, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(ipStr, port))
+					c, err := dialer.DialContext(sweepCtx, "tcp4", net.JoinHostPort(ipStr, port))
 					if err == nil {
 						_ = c.Close()
 						break
@@ -83,5 +109,8 @@ func SweepSubnets(ctx context.Context, cidrs []string) error {
 		}()
 	}
 	wg.Wait()
-	return ctx.Err()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return nil
 }

@@ -91,9 +91,17 @@ var defaultCommonPorts = map[int]string{
 	62078: "apple-lockdownd",
 }
 
+const (
+	maxPortScanPorts    = 1024
+	maxPortScanDuration = 10 * time.Second
+)
+
 func PortScan(ctx context.Context, host string, ports []int) ([]PortResult, error) {
-	if host == "" || strings.ContainsAny(host, " \t\r\n\x00") {
+	if host == "" || strings.HasPrefix(host, "-") || strings.ContainsAny(host, " \t\r\n\x00") {
 		return nil, errors.New("invalid portscan target")
+	}
+	if len(ports) > maxPortScanPorts {
+		return nil, fmt.Errorf("too many ports requested (%d > %d)", len(ports), maxPortScanPorts)
 	}
 	if len(ports) == 0 {
 		for p := range defaultCommonPorts {
@@ -101,6 +109,9 @@ func PortScan(ctx context.Context, host string, ports []int) ([]PortResult, erro
 		}
 		sort.Ints(ports)
 	}
+	scanCtx, cancel := context.WithTimeout(ctx, maxPortScanDuration)
+	defer cancel()
+
 	jobs := make(chan int, len(ports))
 	for _, p := range ports {
 		if p > 0 && p <= 65535 {
@@ -119,10 +130,10 @@ func PortScan(ctx context.Context, host string, ports []int) ([]PortResult, erro
 			defer wg.Done()
 			d := net.Dialer{Timeout: 350 * time.Millisecond}
 			for port := range jobs {
-				if ctx.Err() != nil {
+				if scanCtx.Err() != nil {
 					return
 				}
-				conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+				conn, err := d.DialContext(scanCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 				if err == nil {
 					_ = conn.Close()
 					svc := defaultCommonPorts[port]

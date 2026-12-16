@@ -249,8 +249,15 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, summary)
 }
 
+// publicConfig returns c with the UI password removed; PUT never writes Password, so the UI round-trip is unaffected.
+func publicConfig(c config.Config) config.Config {
+	c.Password = ""
+	return c
+}
+
+// handleGetConfig returns the current configuration without the UI password.
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.cfgMgr.Get())
+	writeJSON(w, http.StatusOK, publicConfig(s.cfgMgr.Get()))
 }
 
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
@@ -298,7 +305,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.cfgMgr.Get())
+	writeJSON(w, http.StatusOK, publicConfig(s.cfgMgr.Get()))
 }
 
 func (s *Server) handleTestNotify(w http.ResponseWriter, r *http.Request) {

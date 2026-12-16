@@ -1,21 +1,22 @@
 # NetAlertX-Go Status
 
 ## Current State
-Initial native Go v0.1 implementation complete and verified:
-- **Zero-CGO single static binary** targeting `darwin/arm64` (Apple Silicon), `darwin/amd64`, and `linux/amd64`.
-- **SQLite WAL Store** (`internal/store`): `modernc.org/sqlite`, 4 tables (`devices`, `events`, `sessions`, `online_history`), full CRUD, search/filtering, session tracking, dashboard stats, retention pruning.
-- **Embedded IEEE OUI Database** (`internal/oui`): 38,184 vendor prefixes compressed in-binary (364 KB) + automatic Apple Private Wi-Fi (LAA) MAC detection.
-- **Native Go Scanner Engine** (`internal/scanner`):
-  - Darwin/Linux interface discovery (filters `lo*`, `utun*`, `awdl*`, `llw*`, `ap*`, `p2p*`, `docker*`, `veth*`) + local host observation.
-  - Unprivileged concurrent active subnet sweeper + OS neighbor cache (`arp -an` / `ndp -an` on macOS, `/proc/net/arp` / `ip neigh` on Linux) + optional Homebrew `arp-scan` acceleration.
-  - Concurrent in-process Reverse DNS (PTR), pure-Go mDNS (`.local` reverse PTR), and pure-Go NetBIOS (`UDP:137` NBSTAT).
-  - Presence state machine (New, Connected, Disconnected, Down, IP Changed) with macOS sleep/wake storm guard.
-  - Interactive NetTools: Wake-on-LAN, Ping (Darwin/Linux flags), concurrent TCP Port Scanner, DNS Lookup.
-- **Notifications** (`internal/notify`): Webhook, ntfy, macOS native `osascript` notifications, and real-time SSE broadcasts.
-- **REST API + SSE + Embedded Dark-Mode Web UI** (`internal/api`, `internal/web`): Single-origin HTTP server, zero external CDN dependencies, offline-capable dashboard.
-- **macOS Packaging** (`packaging/macos/`): System `LaunchDaemon` plist (TN3179 Local Network exempt) + installer script.
+Native Go v0.2 — hardened, fuzz-tested, and verified end-to-end:
+- **Zero-CGO single static binary** targeting `darwin/arm64` (Apple Silicon, 12 MB), `darwin/amd64`, and `linux/amd64`.
+- **Explicit Device Presence State Machine** (`internal/scanner/presence.go`): Pure deterministic `TransitionPresence` covering all 6 states (`unknown`, `online`, `grace`, `offline`, `down`, `archived`) × triggers (`observed`, `missed`) with explicit session open/close actions, macOS sleep/wake storm guard, 15 table-driven state tests, and session-balance invariant verification.
+- **Network & System Safety Hardening**:
+  - `SweepSubnets` strictly enforces RFC 1918 LAN-only targets, clamps `/8`–`/22` to `/24`, caps total hosts (1,024), workers (32), and wall time (10s).
+  - `PortScan` caps ports (1,024) and duration (10s); `Ping` rejects flag injection.
+  - 3 Go fuzzers (`FuzzParseDNSPTRResponse`, `FuzzParseNBNSResponse`, `FuzzParseNeighborOutputs`) verified across 1M+ executions with zero crashes/hangs.
+  - Hardened atomic `0600` config persistence, constant-time auth check (non-empty token), redacted password in `/api/config`, clean SSE shutdown (`SSEBroker.Close()`), and 15s write deadline + 25s heartbeat to evict stuck SSE clients.
+- **Automated Verification & CI**:
+  - `make verify-fast` (`gofmt`, `go vet`, `go test -race ./...`, `node --check`)
+  - `make fuzz` (smoke fuzz pass on packet/neighbor parsers)
+  - `make ui-smoke` (zero-dep headless Chromium smoke test verifying dashboard + all tabs load with zero JS exceptions or console errors)
+  - `make verify` (full local verification + `darwin/arm64` and `linux/amd64` cross-builds)
+  - `.github/workflows/ci.yml` on push/PR to `main`.
 
 ## Next Steps
 - Deploy `bin/netalertx-darwin-arm64` to the Mac mini (`joshuas-mac-mini-5`) and verify live `arp -an` / `ndp -an` / active sweep / optional `brew install arp-scan` + `launchd` startup.
-- Optionally add high-value router/controller plugins (e.g., UniFi, OpenWrt, Pi-hole API, or Tailscale) as native Go scanners.
-- Add optional native macOS menu-bar companion or Homebrew formula if desired.
+- Optionally add write-only secret handling for `webhookAuth`/`ntfyToken`/`apiToken` in `GET /api/config`.
+- Optionally add high-value router/controller scanners (UniFi, Tailscale, Pi-hole API, OpenWrt) as native Go modules.

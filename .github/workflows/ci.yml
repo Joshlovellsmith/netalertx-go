@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: make format-check
+      - run: go vet ./...
+      - run: go test -race -cover ./...
+      - run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./cmd/netalertx
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/netalertx
+      - run: node --check internal/web/static/app.js
