@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"io/fs"
 	"net"
@@ -28,7 +27,12 @@ type Server struct {
 	staticFS  fs.FS
 	startedAt time.Time
 	mux       *http.ServeMux
+	logins    loginLimiter
+	toolSem   chan struct{}
 }
+
+// maxConcurrentTools caps simultaneous /api/tools/* calls (ping, port scan, DNS, WoL).
+const maxConcurrentTools = 4
 
 // NewServer creates a configured HTTP handler for NetAlertX-Go.
 func NewServer(
@@ -50,14 +54,21 @@ func NewServer(
 		staticFS:  staticFS,
 		startedAt: time.Now(),
 		mux:       http.NewServeMux(),
+		toolSem:   make(chan struct{}, maxConcurrentTools),
 	}
 	s.registerRoutes()
 	return s
 }
 
+// registerRoutes attaches every API route, the SSE stream and the embedded UI to the mux.
 func (s *Server) registerRoutes() {
-	// Health & Stats
+	// Health & Auth (public)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	s.mux.HandleFunc("POST /api/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/logout", s.handleLogout)
+
+	// Stats
 	s.mux.HandleFunc("GET /api/stats", s.handleStats)
 	s.mux.HandleFunc("GET /api/system", s.handleSystem)
 	s.mux.HandleFunc("GET /api/history", s.handleHistory)
@@ -80,10 +91,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/notify/test", s.handleTestNotify)
 
 	// Interactive NetTools
-	s.mux.HandleFunc("POST /api/tools/wol", s.handleToolWOL)
-	s.mux.HandleFunc("POST /api/tools/ping", s.handleToolPing)
-	s.mux.HandleFunc("POST /api/tools/portscan", s.handleToolPortScan)
-	s.mux.HandleFunc("POST /api/tools/dns", s.handleToolDNS)
+	s.mux.HandleFunc("POST /api/tools/wol", s.limitTools(s.handleToolWOL))
+	s.mux.HandleFunc("POST /api/tools/ping", s.limitTools(s.handleToolPing))
+	s.mux.HandleFunc("POST /api/tools/portscan", s.limitTools(s.handleToolPortScan))
+	s.mux.HandleFunc("POST /api/tools/dns", s.limitTools(s.handleToolDNS))
 
 	// SSE live stream
 	if s.broker != nil {
@@ -97,31 +108,43 @@ func (s *Server) registerRoutes() {
 	}
 }
 
-// ServeHTTP handles incoming HTTP requests with optional bearer-token enforcement for API calls.
+// ServeHTTP adds security headers to every response and, for /api/* calls, enforces auth (session cookie or
+// bearer token when a password is set) and browser-CSRF defenses on mutating requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Optional API auth if Password is set (token header or same-origin UI).
-	if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" {
+	setSecurityHeaders(w)
+	if strings.HasPrefix(r.URL.Path, "/api/") {
 		cfg := s.cfgMgr.Get()
-		if cfg.Password != "" && !tokenMatches(r, cfg.APIToken) {
+		bearer := bearerMatches(r, cfg.APIToken)
+		if cfg.Password != "" && !publicAPIPaths[r.URL.Path] && !bearer && !sessionValid(r, cfg, time.Now()) {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
+		}
+		// A browser cannot attach the bearer header cross-origin, so token clients skip the CSRF checks.
+		if isMutating(r.Method) && !bearer {
+			if !sameOrigin(r) {
+				writeError(w, http.StatusForbidden, "cross-origin request rejected")
+				return
+			}
+			if requiresJSON(r) && !isJSONContent(r) {
+				writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+				return
+			}
 		}
 	}
 	s.mux.ServeHTTP(w, r)
 }
 
-// tokenMatches reports whether r carries token as a Bearer header or ?token= value, comparing in constant time; an empty token never matches.
-func tokenMatches(r *http.Request, token string) bool {
-	if token == "" {
-		return false
+// limitTools wraps a tool handler so at most maxConcurrentTools run at once; extra calls get 429.
+func (s *Server) limitTools(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case s.toolSem <- struct{}{}:
+			defer func() { <-s.toolSem }()
+			h(w, r)
+		default:
+			writeError(w, http.StatusTooManyRequests, "too many concurrent tool requests")
+		}
 	}
-	want := []byte(token)
-	if auth, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok &&
-		subtle.ConstantTimeCompare([]byte(auth), want) == 1 {
-		return true
-	}
-	q := r.URL.Query().Get("token")
-	return q != "" && subtle.ConstantTimeCompare([]byte(q), want) == 1
 }
 
 // ListenAndServe listens on addr and serves until ctx is canceled, then shuts down gracefully.
@@ -139,7 +162,9 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		// ReadTimeout bounds reading the request only; long-lived SSE responses are unaffected.
+		ReadTimeout: 30 * time.Second,
+		IdleTimeout: 120 * time.Second,
 	}
 	if s.broker != nil {
 		srv.RegisterOnShutdown(s.broker.Close)

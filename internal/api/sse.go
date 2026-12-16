@@ -15,6 +15,8 @@ var (
 	sseWriteTimeout = 15 * time.Second
 	// sseHeartbeat is how often an idle stream gets a comment line, so dead peers are detected and proxies keep the stream open.
 	sseHeartbeat = 25 * time.Second
+	// maxSSEClients caps concurrent streams; further connections get 503 so idle tabs cannot exhaust the server.
+	maxSSEClients = 64
 )
 
 // SSEBroker fans out live events to connected browser clients over /api/sse.
@@ -51,7 +53,8 @@ func (b *SSEBroker) Broadcast(msg model.SSEMessage) {
 	}
 }
 
-// ServeHTTP streams Server-Sent Events to the client until it disconnects, stalls past sseWriteTimeout, or the broker closes.
+// ServeHTTP streams Server-Sent Events to the client until it disconnects, stalls past sseWriteTimeout, or the
+// broker closes; it answers 503 once maxSSEClients streams are open.
 func (b *SSEBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -63,17 +66,24 @@ func (b *SSEBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 	}
+	ch := make(chan model.SSEMessage, 32)
+	b.mu.Lock()
+	if len(b.clients) >= maxSSEClients {
+		b.mu.Unlock()
+		http.Error(w, "too many live streams", http.StatusServiceUnavailable)
+		return
+	}
+	b.clients[ch] = struct{}{}
+	b.mu.Unlock()
+
 	rc := http.NewResponseController(w)
+	// Defensive: clear the server ReadTimeout deadline for this long-lived stream (TestSSESurvivesReadTimeout guards it).
+	_ = rc.SetReadDeadline(time.Time{})
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-
-	ch := make(chan model.SSEMessage, 32)
-	b.mu.Lock()
-	b.clients[ch] = struct{}{}
-	b.mu.Unlock()
 
 	defer func() {
 		b.mu.Lock()

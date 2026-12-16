@@ -9,12 +9,38 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Joshlovellsmith/netalertx-go/internal/model"
 )
 
-func ArpScanAvailable() bool { _, err := exec.LookPath("arp-scan"); return err == nil }
+func ArpScanPath() string {
+	candidates := []string{"arp-scan"}
+	if runtime.GOOS == "darwin" {
+		candidates = append(candidates, "/opt/homebrew/sbin/arp-scan", "/opt/homebrew/bin/arp-scan", "/usr/local/sbin/arp-scan", "/usr/local/bin/arp-scan")
+	}
+	for _, candidate := range candidates {
+		path, err := exec.LookPath(candidate)
+		if err != nil {
+			continue
+		}
+		if os.Geteuid() == 0 {
+			fi, err := os.Stat(path)
+			if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0 {
+				continue
+			}
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st.Uid != 0 {
+				continue
+			}
+		}
+		return path
+	}
+	return ""
+}
+
+func ArpScanAvailable() bool { return ArpScanPath() != "" }
 
 func ParseDarwinARP(raw string) []model.Observation     { return parseRows(raw, "arp") }
 func ParseLinuxProcARP(raw string) []model.Observation  { return parseRows(raw, "proc") }
@@ -54,7 +80,7 @@ func parseRows(raw, source string) []model.Observation {
 			if len(f) < 2 {
 				continue
 			}
-			ip, mac, vendor = f[0], f[1], strings.Join(f[2:], " ")
+			ip, mac, vendor = f[0], f[1], knownVendor(strings.Join(f[2:], " "))
 		default:
 			continue
 		}
@@ -99,12 +125,12 @@ func ReadOSNeighbors(ctx context.Context) ([]model.Observation, error) {
 			out = parseRows(string(b), "ip")
 		}
 	case "darwin":
-		b, err := exec.CommandContext(ctx, "arp", "-an").Output()
+		b, err := exec.CommandContext(ctx, "/usr/sbin/arp", "-an").Output()
 		if err != nil {
 			return nil, err
 		}
 		out = ParseDarwinARP(string(b))
-		if b, err := exec.CommandContext(ctx, "ndp", "-an").Output(); err == nil {
+		if b, err := exec.CommandContext(ctx, "/usr/sbin/ndp", "-an").Output(); err == nil {
 			out = append(out, parseRows(string(b), "ndp")...)
 		}
 	default:
@@ -117,10 +143,54 @@ func ReadOSNeighbors(ctx context.Context) ([]model.Observation, error) {
 	return out, ctx.Err()
 }
 
-func RunArpScan(ctx context.Context, ifaces []model.NetInterface, subnets []string) ([]model.Observation, error) {
-	if !ArpScanAvailable() {
-		return nil, errors.ErrUnsupported
+// interfaceTargets intersects configured networks with the directly attached LANs.
+// Keep the host bits until after the intersection so wide networks clamp locally.
+func interfaceTargets(iface model.NetInterface, subnets []string) []string {
+	var targets []string
+	seen := make(map[netip.Prefix]bool)
+	total := 0
+	add := func(p netip.Prefix) {
+		p = boundedPrefix(p)
+		if !p.IsValid() || seen[p] {
+			return
+		}
+		size := 1 << (32 - p.Bits())
+		if total+size > maxSweepTotalHosts {
+			return
+		}
+		total += size
+		seen[p] = true
+		targets = append(targets, p.String())
 	}
+	for _, raw := range iface.CIDRs {
+		local, err := netip.ParsePrefix(raw)
+		if err != nil || !isPrivateLANAddr(local.Addr()) {
+			continue
+		}
+		if len(subnets) == 0 {
+			add(local)
+			continue
+		}
+		for _, raw := range subnets {
+			p, err := netip.ParsePrefix(raw)
+			if err != nil || !local.Overlaps(p) {
+				continue
+			}
+			if p.Contains(local.Addr()) {
+				p = netip.PrefixFrom(local.Addr(), max(local.Bits(), p.Bits()))
+			}
+			add(p)
+		}
+	}
+	return targets
+}
+
+func RunArpScan(ctx context.Context, ifaces []model.NetInterface, subnets []string) ([]model.Observation, map[string]bool, error) {
+	path := ArpScanPath()
+	if path == "" {
+		return nil, nil, errors.ErrUnsupported
+	}
+	covered := make(map[string]bool)
 	var out []model.Observation
 	now := time.Now()
 	for _, iface := range ifaces {
@@ -128,17 +198,18 @@ func RunArpScan(ctx context.Context, ifaces []model.NetInterface, subnets []stri
 			continue
 		}
 		args := []string{"--interface=" + iface.Name, "--retry=1", "--timeout=250"}
-		if len(subnets) > 0 {
-			args = append(args, subnets...)
-		} else {
-			args = append(args, "--localnet")
+		targets := interfaceTargets(iface, subnets)
+		if len(targets) == 0 {
+			continue
 		}
+		args = append(args, targets...)
 		runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		b, err := exec.CommandContext(runCtx, "arp-scan", args...).Output()
+		b, err := exec.CommandContext(runCtx, path, args...).Output()
 		cancel()
 		if err != nil {
 			continue
 		}
+		covered[iface.Name] = true
 		rows := ParseArpScanOutput(string(b))
 		for i := range rows {
 			rows[i].Interface = iface.Name
@@ -146,5 +217,5 @@ func RunArpScan(ctx context.Context, ifaces []model.NetInterface, subnets []stri
 		}
 		out = append(out, rows...)
 	}
-	return out, nil
+	return out, covered, ctx.Err()
 }

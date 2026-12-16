@@ -69,7 +69,7 @@ func newManager(t *testing.T, fn func(*config.Config)) *config.Manager {
 	return m
 }
 
-var testDev = model.Device{MAC: "aa:bb:cc:dd:ee:01", Name: "Laptop", Vendor: "Acme", LastIP: "192.168.1.5", AlertDown: true}
+var testDev = model.Device{MAC: "aa:bb:cc:dd:ee:01", Name: "Laptop", Vendor: "Acme", LastIP: "192.168.1.5", AlertDown: true, AlertEvents: true}
 
 func testEvent(typ model.EventType) model.Event {
 	return model.Event{ID: 7, MAC: testDev.MAC, DeviceName: "Laptop", IP: "192.168.1.5", Type: typ,
@@ -174,6 +174,13 @@ func TestDispatchGating(t *testing.T) {
 			func(d *model.Device) { d.AlertDown = false }, 0},
 		{"down enabled", func(c *config.Config) { c.NotifyDeviceDown = true }, model.EventDeviceDown, nil, 1},
 		{"ip disabled", func(c *config.Config) { c.NotifyNewDevice = true }, model.EventIPChanged, nil, 0},
+		{"ip enabled", func(c *config.Config) { c.NotifyIPChange = true }, model.EventIPChanged, nil, 1},
+		{"ip needs alertEvents", func(c *config.Config) { c.NotifyIPChange = true }, model.EventIPChanged,
+			func(d *model.Device) { d.AlertEvents = false }, 0},
+		{"new needs alertEvents", func(c *config.Config) { c.NotifyNewDevice = true }, model.EventNewDevice,
+			func(d *model.Device) { d.AlertEvents = false }, 0},
+		{"archived never", func(c *config.Config) { c.NotifyNewDevice, c.NotifyDeviceDown, c.NotifyIPChange = true, true, true },
+			model.EventDeviceDown, func(d *model.Device) { d.IsArchived = true }, 0},
 		{"connected never", func(c *config.Config) { c.NotifyNewDevice, c.NotifyDeviceDown, c.NotifyIPChange = true, true, true },
 			model.EventConnected, nil, 0},
 	}
@@ -311,6 +318,69 @@ func TestMacOSChannel(t *testing.T) {
 	d2.goos = "linux"
 	if err := d2.SendTest(context.Background()); err == nil {
 		t.Fatal("macOS channel should be ignored off darwin")
+	}
+}
+
+func TestErrorsNeverEchoUpstreamBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("SECRET-INTERNAL-RESPONSE"))
+	}))
+	t.Cleanup(srv.Close)
+	mgr := newManager(t, func(c *config.Config) { c.WebhookURL = srv.URL })
+	err := NewDispatcher(mgr, nil).SendTest(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	target := newRecorder(t, http.StatusOK)
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.srv.URL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redir.Close)
+	mgr := newManager(t, func(c *config.Config) { c.WebhookURL = redir.URL; c.WebhookAuth = "Bearer s" })
+	err := NewDispatcher(mgr, nil).SendTest(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "307") {
+		t.Fatalf("err = %v, want HTTP 307", err)
+	}
+	if n := len(target.all()); n != 0 {
+		t.Fatalf("redirect target received %d requests", n)
+	}
+}
+
+func TestDeliveryConcurrencyIsBounded(t *testing.T) {
+	var mu sync.Mutex
+	inFlight, peak := 0, 0
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inFlight++
+		peak = max(peak, inFlight)
+		mu.Unlock()
+		<-release
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+	}))
+	t.Cleanup(srv.Close)
+	mgr := newManager(t, func(c *config.Config) { c.NotifyNewDevice = true; c.WebhookURL = srv.URL })
+	d := NewDispatcher(mgr, nil)
+	for range 12 {
+		d.Dispatch(context.Background(), testEvent(model.EventNewDevice), testDev)
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	d.Wait()
+	if peak > maxConcurrentSends || peak == 0 {
+		t.Fatalf("peak concurrent sends = %d, want 1..%d", peak, maxConcurrentSends)
+	}
+}
+
+func TestOsascriptPathIsAbsolute(t *testing.T) {
+	if osascriptPath != "/usr/bin/osascript" {
+		t.Fatalf("osascriptPath = %q", osascriptPath)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -53,7 +54,7 @@ func TestNBNS(t *testing.T) {
 }
 
 func TestInterfaceFilter(t *testing.T) {
-	for _, name := range []string{"lo0", "utun3", "tun0", "tap0", "awdl0", "llw0", "ap1", "p2p0", "docker0", "veth123", "br-test", "virbr0", "anpi0"} {
+	for _, name := range []string{"lo0", "utun3", "tun0", "tap0", "awdl0", "llw0", "ap1", "p2p0", "docker0", "veth123", "br-test", "bridge0", "virbr0", "anpi0"} {
 		i := net.Interface{Name: name, Flags: net.FlagUp}
 		if skipReason(i, nil) == "" || skipReason(i, []string{name}) != "" {
 			t.Fatal(name)
@@ -92,21 +93,22 @@ type memoryStore struct {
 func (s *memoryStore) ListAllDevicesMap(context.Context) (map[string]model.Device, error) {
 	return s.devices, nil
 }
-func (s *memoryStore) UpsertDevice(_ context.Context, d model.Device) error {
-	s.devices[d.MAC] = d
-	return nil
-}
-func (s *memoryStore) InsertEvent(_ context.Context, ev model.Event) (int64, error) {
-	s.events = append(s.events, ev.Type)
-	return int64(len(s.events)), nil
-}
-func (s *memoryStore) OpenSession(context.Context, string, string, time.Time) error {
-	s.opens++
-	return nil
-}
-func (s *memoryStore) CloseOpenSession(context.Context, string, time.Time) error {
-	s.closes++
-	return nil
+func (s *memoryStore) ApplyPresenceTransition(_ context.Context, mac string, d model.Device, action string, events []model.Event, observed bool, _ time.Time) ([]model.Event, error) {
+	if old, ok := s.devices[mac]; old.IsArchived || (!observed && !ok) {
+		return nil, nil
+	}
+	s.devices[mac] = d
+	switch action {
+	case "open":
+		s.opens++
+	case "close":
+		s.closes++
+	}
+	for i, ev := range events {
+		s.events = append(s.events, ev.Type)
+		events[i].ID = int64(len(s.events))
+	}
+	return events, nil
 }
 func (s *memoryStore) RecordOnlineHistory(_ context.Context, p model.OnlineHistoryPoint) error {
 	s.history = append(s.history, p)
@@ -160,7 +162,9 @@ func TestPresence(t *testing.T) {
 
 func TestWakeGap(t *testing.T) {
 	now := time.Now()
-	if wakeGap(time.Time{}, now, time.Minute) || wakeGap(now, now.Add(time.Minute), time.Minute) || !wakeGap(now, now.Add(time.Hour), time.Minute) {
+	start := now.Add(time.Minute)
+	end := start.Add(time.Hour)
+	if wakeGap(time.Time{}, start, end, time.Minute) || wakeGap(now, start, end, time.Minute) || !wakeGap(now, end, end, time.Minute) {
 		t.Fatal("unexpected wake detection")
 	}
 }
@@ -181,5 +185,64 @@ func TestConcurrentScanWaiter(t *testing.T) {
 	close(r.done)
 	if got, err := e.TriggerScan(t.Context()); err != nil || got != r.summary {
 		t.Fatal(got, err)
+	}
+}
+
+func TestInterfaceTargetsAndCoverage(t *testing.T) {
+	i := model.NetInterface{Name: "en0", IsUp: true, IPv4: []string{"192.168.42.17"}, CIDRs: []string{"192.168.42.17/16"}}
+	for _, subnets := range [][]string{nil, {"192.168.0.0/16"}} {
+		if got := interfaceTargets(i, subnets); !slices.Equal(got, []string{"192.168.42.0/24"}) {
+			t.Fatal(got)
+		}
+	}
+	if got := collectSweepTargets(i.CIDRs); len(got) != 254 || got[0].String() != "192.168.42.1" || got[253].String() != "192.168.42.254" {
+		t.Fatal(got)
+	}
+	if got := interfaceTargets(i, []string{"10.0.0.0/8", "8.8.8.8/24"}); len(got) != 0 {
+		t.Fatal(got)
+	}
+	dir := t.TempDir()
+	script := `#!/bin/sh
+[ "$1" = "--interface=en0" ] && [ "$4" = "192.168.42.0/24" ] && [ "$#" = 4 ]
+`
+	if err := os.WriteFile(filepath.Join(dir, "arp-scan"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	j := i
+	j.Name = "en1"
+	_, covered, err := RunArpScan(t.Context(), []model.NetInterface{i, j}, nil)
+	if err != nil || !covered["en0"] || covered["en1"] {
+		t.Fatal(covered, err)
+	}
+}
+
+func TestRefreshObservedNamesAndVendor(t *testing.T) {
+	d := model.Device{MAC: mac, LastIP: "192.168.1.1", HostnameDNS: "old", HostnameMDNS: "old", HostnameNBNS: "old", Vendor: "(Unknown)"}
+	o := ParseArpScanOutput("192.168.1.2 " + mac + " (Unknown: locally administered)")[0]
+	if o.Vendor != "" {
+		t.Fatal(o)
+	}
+	got := TransitionPresence(d, true, PresenceInput{Trigger: TriggerObserved, Observation: o, LookupVendor: func(string) string { return "Acme" }}).Device
+	if got.Vendor != "Acme" || got.HostnameDNS != "" || got.HostnameMDNS != "" || got.HostnameNBNS != "" {
+		t.Fatal(got)
+	}
+}
+
+func TestDirectedBroadcast(t *testing.T) {
+	for raw, want := range map[string]string{
+		"192.168.42.17/16": "192.168.255.255",
+		"192.168.42.17/23": "192.168.43.255",
+		"10.1.2.133/26":    "10.1.2.191",
+	} {
+		ip, broadcast := directedBroadcast(raw)
+		if broadcast.String() != want || ip.Equal(broadcast) {
+			t.Fatal(raw, ip, broadcast)
+		}
+	}
+	for _, raw := range []string{"10.0.0.1/31", "10.0.0.1/32", "fe80::1/64", "bad"} {
+		if _, broadcast := directedBroadcast(raw); broadcast != nil {
+			t.Fatal(raw, broadcast)
+		}
 	}
 }

@@ -15,10 +15,7 @@ import (
 
 type Store interface {
 	ListAllDevicesMap(ctx context.Context) (map[string]model.Device, error)
-	UpsertDevice(ctx context.Context, d model.Device) error
-	InsertEvent(ctx context.Context, ev model.Event) (int64, error)
-	OpenSession(ctx context.Context, mac, ip string, startedAt time.Time) error
-	CloseOpenSession(ctx context.Context, mac string, endedAt time.Time) error
+	ApplyPresenceTransition(ctx context.Context, mac string, d model.Device, sessionAction string, events []model.Event, isObserved bool, now time.Time) ([]model.Event, error)
 	RecordOnlineHistory(ctx context.Context, pt model.OnlineHistoryPoint) error
 	GetDashboardStats(ctx context.Context) (model.DashboardStats, error)
 	PruneOldData(ctx context.Context, eventDays, historyDays int) error
@@ -109,12 +106,16 @@ func (e *Engine) TriggerScan(ctx context.Context) (ScanSummary, error) {
 	return r.summary, r.err
 }
 
-func wakeGap(previous, now time.Time, interval time.Duration) bool {
+func wakeGap(previous, start, now time.Time, interval time.Duration) bool {
+	// During a scan, only clock divergence indicates sleep. A long scan alone is normal.
+	if now.Round(0).Sub(start.Round(0))-now.Sub(start) > 5*time.Second {
+		return true
+	}
 	if previous.IsZero() {
 		return false
 	}
-	wall := now.Round(0).Sub(previous.Round(0))
-	return wall-now.Sub(previous) > 5*time.Second || wall > 3*interval
+	wall := start.Round(0).Sub(previous.Round(0))
+	return wall-start.Sub(previous) > 5*time.Second || wall > 3*interval
 }
 
 func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
@@ -129,19 +130,15 @@ func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
 		return summary, err
 	}
 	scope := map[string]bool{}
-	var sweepCIDRs []string
 	for _, i := range ifs {
 		if !i.Skipped {
 			scope[i.Name] = true
-			sweepCIDRs = append(sweepCIDRs, i.CIDRs...)
 		}
 	}
 	if len(scope) == 0 {
 		return summary, fmt.Errorf("no eligible interfaces")
 	}
-	if len(cfg.Subnets) > 0 {
-		sweepCIDRs = cfg.Subnets
-	}
+
 	var prefixes []netip.Prefix
 	for _, s := range cfg.Subnets {
 		p, err := netip.ParsePrefix(s)
@@ -152,14 +149,19 @@ func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
 	}
 
 	var arpScanObs []model.Observation
-	if cfg.UseArpScan && ArpScanAvailable() {
-		if obs, err := RunArpScan(ctx, ifs, cfg.Subnets); err == nil && len(obs) > 0 {
-			arpScanObs = obs
-			summary.PassiveOnly = false
-		}
+	var covered map[string]bool
+	if cfg.UseArpScan {
+		arpScanObs, covered, _ = RunArpScan(ctx, ifs, cfg.Subnets)
+		summary.PassiveOnly = len(covered) == 0
 	}
-	if cfg.ActiveSweep && len(arpScanObs) == 0 && len(sweepCIDRs) > 0 {
-		if err := SweepSubnets(ctx, sweepCIDRs); err == nil {
+	if cfg.ActiveSweep {
+		var sweepCIDRs []string
+		for _, iface := range ifs {
+			if !iface.Skipped && !covered[iface.Name] {
+				sweepCIDRs = append(sweepCIDRs, interfaceTargets(iface, cfg.Subnets)...)
+			}
+		}
+		if len(sweepCIDRs) > 0 && SweepSubnets(ctx, sweepCIDRs) == nil {
 			summary.PassiveOnly = false
 		}
 	}
@@ -169,8 +171,8 @@ func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
 		return summary, err
 	}
 	allObs := make([]model.Observation, 0, len(arpScanObs)+len(neighbors)+len(ifs))
-	allObs = append(allObs, arpScanObs...)
 	allObs = append(allObs, neighbors...)
+	allObs = append(allObs, arpScanObs...)
 	allObs = append(allObs, OwnDeviceObservations(ifs, start)...)
 
 	seen := map[string]model.Observation{}
@@ -231,7 +233,7 @@ func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
 	now := time.Now()
 	_, prev, _, _ := e.Status()
 	interval := time.Duration(cfg.ScanIntervalSec) * time.Second
-	summary.Guarded = cfg.SleepWakeGuard && (wakeGap(prev, now, interval) || wakeGap(start, now, interval))
+	summary.Guarded = cfg.SleepWakeGuard && wakeGap(prev, start, now, interval)
 	summary.Observed = len(seen)
 	summary.Events, err = e.reconcile(ctx, cfg, now, seen, dnsNames, mdnsNames, nbnsNames, scope, prefixes, summary.Guarded)
 	if err != nil {
@@ -288,35 +290,24 @@ func (e *Engine) reconcile(ctx context.Context, cfg config.Config, now time.Time
 		vendorLookup = e.oui.Lookup
 	}
 
-	apply := func(tr PresenceTransition) error {
+	apply := func(tr PresenceTransition, observed bool) error {
 		if !tr.Changed {
 			return nil
 		}
 		d := tr.Device
-		if err := e.store.UpsertDevice(ctx, d); err != nil {
-			return err
-		}
-		switch tr.SessionAction {
-		case SessionOpen:
-			if err := e.store.OpenSession(ctx, d.MAC, d.LastIP, now); err != nil {
-				return err
-			}
-		case SessionClose:
-			if err := e.store.CloseOpenSession(ctx, d.MAC, now); err != nil {
-				return err
-			}
-		case SessionNone:
-		}
+		events := make([]model.Event, 0, len(tr.Events))
 		for _, kind := range tr.Events {
 			ev := model.Event{MAC: d.MAC, IP: d.LastIP, DeviceName: d.DisplayName(), Timestamp: now, Type: kind}
 			if kind == model.EventIPChanged {
 				ev.Details = tr.OldIP + " -> " + d.LastIP
 			}
-			id, err := e.store.InsertEvent(ctx, ev)
-			if err != nil {
-				return err
-			}
-			ev.ID = id
+			events = append(events, ev)
+		}
+		committed, err := e.store.ApplyPresenceTransition(ctx, d.MAC, d, string(tr.SessionAction), events, observed, now)
+		if err != nil {
+			return err
+		}
+		for _, ev := range committed {
 			count++
 			if e.notifier != nil {
 				e.notifier.Dispatch(ctx, ev, d)
@@ -338,7 +329,7 @@ func (e *Engine) reconcile(ctx context.Context, cfg config.Config, now time.Time
 			OfflineGraceScans: cfg.OfflineGraceScans,
 			SleepWakeGuarded:  guard,
 		})
-		if err := apply(tr); err != nil {
+		if err := apply(tr, true); err != nil {
 			return count, err
 		}
 	}
@@ -356,7 +347,7 @@ func (e *Engine) reconcile(ctx context.Context, cfg config.Config, now time.Time
 			OfflineGraceScans: cfg.OfflineGraceScans,
 			SleepWakeGuarded:  guard,
 		})
-		if err := apply(tr); err != nil {
+		if err := apply(tr, false); err != nil {
 			return count, err
 		}
 	}

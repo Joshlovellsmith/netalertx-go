@@ -16,6 +16,7 @@
         <span id="live" class="live" role="status"><span class="dot"></span><span>Connecting</span></span>
         <span id="scan-meta" class="scan-meta">Loading scan status…</span>
         <button id="scan-button" class="primary" type="button"><span id="scan-spinner" class="spinner" hidden></span><span id="scan-label">Scan Now</span></button>
+        <button id="logout-button" type="button" hidden>Sign out</button>
       </div>
     </div>
   </header>
@@ -90,6 +91,16 @@
       <button id="drawer-close" class="icon-button" aria-label="Close device details" type="button" autofocus>×</button>
     </div>
     <div id="drawer-content" class="drawer-content"></div>
+  </dialog>
+  <dialog id="login-dialog" class="login" aria-labelledby="login-title">
+    <form id="login-form" class="login-form" method="dialog">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">⌁</span><span>NetAlertX<span class="brand-go">-Go</span></span></div>
+      <h2 id="login-title">Sign in</h2>
+      <p class="muted">This dashboard is password protected.</p>
+      <label class="field"><span>Password</span><input id="login-password" name="password" type="password" autocomplete="current-password" required autofocus></label>
+      <p id="login-message" class="message" role="status" hidden></p>
+      <button id="login-submit" class="primary" type="submit">Sign in</button>
+    </form>
   </dialog>
   <div id="toasts" class="toasts" aria-live="polite" aria-relevant="additions"></div>
 </body>

@@ -24,23 +24,30 @@ func isPrivateLANAddr(addr netip.Addr) bool {
 	return addr.IsPrivate()
 }
 
+// boundedPrefix keeps large LANs centered on the interface address.
+func boundedPrefix(p netip.Prefix) netip.Prefix {
+	if !isPrivateLANAddr(p.Addr()) || p.Bits() > 30 {
+		return netip.Prefix{}
+	}
+	if p.Bits() < 23 {
+		p = netip.PrefixFrom(p.Addr(), 24)
+	}
+	return p.Masked()
+}
+
 // collectSweepTargets expands allowed private IPv4 CIDRs into a strictly bounded host list.
 func collectSweepTargets(cidrs []string) []netip.Addr {
 	var ips []netip.Addr
 	seen := make(map[netip.Addr]struct{})
 	for _, raw := range cidrs {
 		p, err := netip.ParsePrefix(raw)
-		if err != nil || !p.Addr().Is4() {
+		if err != nil {
 			continue
 		}
-		if !isPrivateLANAddr(p.Addr()) {
+		p = boundedPrefix(p)
+		if !p.IsValid() {
 			continue
 		}
-		// Clamp huge subnets (e.g., /16 or /8) to the local /24 around the interface IP.
-		if p.Bits() < 23 {
-			p = netip.PrefixFrom(p.Addr(), 24)
-		}
-		p = p.Masked()
 		count := 0
 		for addr := p.Addr().Next(); p.Contains(addr) && count < maxSweepHostsPerCIDR && len(ips) < maxSweepTotalHosts; addr = addr.Next() {
 			// Skip broadcast address of the prefix.

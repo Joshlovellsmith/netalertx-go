@@ -81,7 +81,7 @@ func DefaultDataDir() string {
 func DefaultConfig() Config {
 	dataDir := DefaultDataDir()
 	return Config{
-		ListenAddr:          "0.0.0.0",
+		ListenAddr:          "127.0.0.1",
 		Port:                20211,
 		APIToken:            generateToken(),
 		DataDir:             dataDir,
@@ -132,12 +132,7 @@ func Load(path string) (*Manager, error) {
 	if cfg.APIToken == "" {
 		cfg.APIToken = generateToken()
 	}
-	if cfg.ScanIntervalSec < 10 {
-		cfg.ScanIntervalSec = 10
-	}
-	if cfg.OfflineGraceScans < 1 {
-		cfg.OfflineGraceScans = 1
-	}
+	clampBounds(&cfg)
 
 	m := &Manager{path: path, cfg: cfg}
 	if errors.Is(err, os.ErrNotExist) {
@@ -161,12 +156,7 @@ func (m *Manager) Update(fn func(*Config)) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	fn(&m.cfg)
-	if m.cfg.ScanIntervalSec < 10 {
-		m.cfg.ScanIntervalSec = 10
-	}
-	if m.cfg.OfflineGraceScans < 1 {
-		m.cfg.OfflineGraceScans = 1
-	}
+	clampBounds(&m.cfg)
 	return m.saveLocked()
 }
 
@@ -215,6 +205,25 @@ func (m *Manager) saveLocked() error {
 	return nil
 }
 
+// Bounds for numeric settings; Load and Update clamp every value into these ranges.
+const (
+	MinScanIntervalSec   = 10
+	MaxScanIntervalSec   = 86400
+	MinOfflineGraceScans = 1
+	MaxOfflineGraceScans = 100
+	MinRetentionDays     = 1
+	MaxRetentionDays     = 3650
+)
+
+// clampBounds forces the scan interval, offline grace and retention settings into their supported ranges.
+func clampBounds(cfg *Config) {
+	cfg.ScanIntervalSec = min(max(cfg.ScanIntervalSec, MinScanIntervalSec), MaxScanIntervalSec)
+	cfg.OfflineGraceScans = min(max(cfg.OfflineGraceScans, MinOfflineGraceScans), MaxOfflineGraceScans)
+	cfg.EventRetentionDays = min(max(cfg.EventRetentionDays, MinRetentionDays), MaxRetentionDays)
+	cfg.HistoryRetentionDay = min(max(cfg.HistoryRetentionDay, MinRetentionDays), MaxRetentionDays)
+}
+
+// applyEnvOverrides applies NETALERTX_* environment variables on top of cfg.
 func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("NETALERTX_LISTEN"); v != "" {
 		cfg.ListenAddr = v

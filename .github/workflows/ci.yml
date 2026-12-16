@@ -32,3 +32,15 @@ jobs:
       - run: node --check internal/web/static/app.js
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: plutil -lint packaging/macos/local.netalertx.plist
+      - run: bash -n packaging/macos/install-macos.sh
+      - run: go test -race ./...
+      - run: CGO_ENABLED=0 go build ./cmd/netalertx

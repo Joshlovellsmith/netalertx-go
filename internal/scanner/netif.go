@@ -23,7 +23,7 @@ func skipReason(i net.Interface, allowed []string) string {
 	if i.Flags&net.FlagLoopback != 0 {
 		return "loopback"
 	}
-	for _, prefix := range []string{"lo", "utun", "tun", "tap", "awdl", "llw", "ap", "p2p", "docker", "veth", "br-", "virbr", "anpi"} {
+	for _, prefix := range []string{"lo", "utun", "tun", "tap", "awdl", "llw", "ap", "p2p", "docker", "veth", "br-", "bridge", "virbr", "anpi"} {
 		if strings.HasPrefix(i.Name, prefix) {
 			return "excluded interface prefix " + prefix
 		}
@@ -56,7 +56,7 @@ func DiscoverInterfaces(allowed []string) ([]model.NetInterface, error) {
 			}
 			if n.IP.To4() != nil {
 				d.IPv4 = append(d.IPv4, n.IP.String())
-				d.CIDRs = append(d.CIDRs, (&net.IPNet{IP: n.IP.Mask(n.Mask), Mask: n.Mask}).String())
+				d.CIDRs = append(d.CIDRs, n.String())
 				d.IsDefault = d.IsDefault || local.Equal(n.IP)
 			} else {
 				d.IPv6 = append(d.IPv6, n.IP.String())

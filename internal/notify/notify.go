@@ -20,8 +20,14 @@ import (
 	"github.com/Joshlovellsmith/netalertx-go/internal/model"
 )
 
-// sendTimeout bounds each individual channel delivery.
-const sendTimeout = 5 * time.Second
+const (
+	// sendTimeout bounds each individual channel delivery.
+	sendTimeout = 5 * time.Second
+	// maxConcurrentSends caps simultaneous outbound deliveries so an event burst cannot open unbounded connections.
+	maxConcurrentSends = 4
+	// osascriptPath is absolute so a planted osascript earlier in PATH is never executed.
+	osascriptPath = "/usr/bin/osascript"
+)
 
 // Dispatcher routes events to the SSE broadcaster and configured notification channels.
 type Dispatcher struct {
@@ -29,6 +35,7 @@ type Dispatcher struct {
 	onBroadcast func(model.SSEMessage)
 	client      *http.Client
 	wg          sync.WaitGroup
+	sem         chan struct{}
 
 	// goos and runOSA are indirections so tests can exercise the macOS path.
 	goos   string
@@ -60,10 +67,28 @@ func NewDispatcher(cfgMgr *config.Manager, onBroadcast func(model.SSEMessage)) *
 	return &Dispatcher{
 		cfgMgr:      cfgMgr,
 		onBroadcast: onBroadcast,
-		client:      &http.Client{Timeout: sendTimeout},
-		goos:        runtime.GOOS,
-		runOSA:      runOsascript,
+		client: &http.Client{
+			Timeout: sendTimeout,
+			// Never follow redirects: a webhook target must not be able to bounce requests (and auth headers) elsewhere.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		sem:    make(chan struct{}, maxConcurrentSends),
+		goos:   runtime.GOOS,
+		runOSA: runOsascript,
 	}
+}
+
+// deliver runs send under the concurrency semaphore and a per-delivery timeout derived from ctx.
+func (d *Dispatcher) deliver(ctx context.Context, send func(context.Context, message) error, m message) error {
+	select {
+	case d.sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-d.sem }()
+	cctx, cancel := context.WithTimeout(ctx, sendTimeout)
+	defer cancel()
+	return send(cctx, m)
 }
 
 // Wait blocks until all in-flight asynchronous deliveries have finished.
@@ -91,9 +116,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, ev model.Event, dev model.Dev
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
-			cctx, cancel := context.WithTimeout(base, sendTimeout)
-			defer cancel()
-			if err := send(cctx, msg); err != nil {
+			if err := d.deliver(base, send, msg); err != nil {
 				slog.Warn("notification delivery failed", "channel", name, "event", ev.Type, "mac", ev.MAC, "err", err)
 			}
 		}()
@@ -131,9 +154,7 @@ func (d *Dispatcher) SendTest(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cctx, cancel := context.WithTimeout(ctx, sendTimeout)
-			defer cancel()
-			if err := send(cctx, msg); err != nil {
+			if err := d.deliver(ctx, send, msg); err != nil {
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("%s: %w", name, err))
 				mu.Unlock()
@@ -144,15 +165,19 @@ func (d *Dispatcher) SendTest(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// shouldNotify reports whether the event type is enabled for external notification.
+// shouldNotify reports whether ev should go to external channels: never for archived devices,
+// down events need the device's AlertDown flag, and other events need its AlertEvents flag.
 func shouldNotify(cfg config.Config, ev model.Event, dev model.Device) bool {
+	if dev.IsArchived {
+		return false
+	}
 	switch ev.Type {
 	case model.EventNewDevice:
-		return cfg.NotifyNewDevice
+		return cfg.NotifyNewDevice && dev.AlertEvents
 	case model.EventDeviceDown:
 		return cfg.NotifyDeviceDown && dev.AlertDown
 	case model.EventIPChanged:
-		return cfg.NotifyIPChange
+		return cfg.NotifyIPChange && dev.AlertEvents
 	default:
 		return false
 	}
@@ -247,16 +272,18 @@ func (d *Dispatcher) sendNtfy(ctx context.Context, cfg config.Config, m message)
 	return d.do(req)
 }
 
-// do executes req and turns a non-2xx response into an error.
+// do executes req and turns a non-2xx response into an error carrying only the status code,
+// so an attacker-chosen URL's response body is never read back to the caller.
 func (d *Dispatcher) do(req *http.Request) error {
 	resp, err := d.client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	// Drain a bounded amount so the connection can be reused; the content is discarded.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -278,9 +305,9 @@ func appleScript(title, body string) string {
 		escapeAppleScript(body), escapeAppleScript(title))
 }
 
-// runOsascript runs script with osascript (no shell involved), bounded by ctx.
+// runOsascript runs script with /usr/bin/osascript (absolute path, no shell involved), bounded by ctx.
 func runOsascript(ctx context.Context, script string) error {
-	out, err := exec.CommandContext(ctx, "osascript", "-e", script).CombinedOutput()
+	out, err := exec.CommandContext(ctx, osascriptPath, "-e", script).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("osascript: %w: %s", err, strings.TrimSpace(string(out)))
 	}

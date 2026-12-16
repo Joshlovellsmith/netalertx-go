@@ -51,8 +51,8 @@ const settingsSections = [
     ["sleepWakeGuard", "Sleep/wake guard", "checkbox"],
   ]],
   ["Retention", [
-    ["eventRetentionDays", "Event retention (days)", "number", 0],
-    ["historyRetentionDays", "Presence history retention (days)", "number", 0],
+    ["eventRetentionDays", "Event retention (days)", "number", 1],
+    ["historyRetentionDays", "Presence history retention (days)", "number", 1],
   ]],
   ["Notifications", [
     ["notifyNewDevice", "New devices", "checkbox"],
@@ -61,11 +61,17 @@ const settingsSections = [
     ["macOSNotify", "macOS native notifications", "checkbox"],
     ["webhookURL", "Webhook URL", "url"],
     ["webhookAuth", "Webhook auth", "password"],
+    ["clearWebhookAuth", "Remove saved webhook auth", "checkbox"],
     ["ntfyURL", "ntfy URL", "url"],
     ["ntfyTopic", "ntfy topic", "text"],
     ["ntfyToken", "ntfy token", "password"],
+    ["clearNtfyToken", "Remove saved ntfy token", "checkbox"],
   ]],
 ];
+// Write-only secrets: the API returns only a has* flag, and a blank field keeps the stored value.
+const secretFlags = { webhookAuth: "hasWebhookAuth", ntfyToken: "hasNtfyToken" };
+const clearFlags = { clearWebhookAuth: "hasWebhookAuth", clearNtfyToken: "hasNtfyToken" };
+const secretPlaceholder = "Configured (leave blank to keep)";
 
 const state = {
   view: "devices",
@@ -86,6 +92,8 @@ let eventsRequest = 0;
 let historyRequest = 0;
 let searchTimer;
 let scanPosting = false;
+let liveStream = null;
+let liveRetry;
 const deviceUpdates = new Set();
 
 function el(tag, className, ...children) {
@@ -102,13 +110,16 @@ function button(label, className, action) {
   return node;
 }
 
+/**
+ * Calls the JSON API, always declaring a JSON body on mutating requests (the server's CSRF check requires it),
+ * opens the login dialog on 401, and throws on any error response.
+ */
 async function api(path, method = "GET", body) {
-  const options = { method, cache: "no-store", headers: { Accept: "application/json" } };
-  if (body !== undefined) {
-    options.headers["Content-Type"] = "application/json";
-    options.body = JSON.stringify(body);
-  }
+  const options = { method, cache: "no-store", credentials: "same-origin", headers: { Accept: "application/json" } };
+  if (method !== "GET") options.headers["Content-Type"] = "application/json";
+  if (body !== undefined) options.body = JSON.stringify(body);
   const response = await fetch(`/api${path}`, options);
+  if (response.status === 401 && path !== "/login") requireLogin();
   const payload = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok || payload?.error) {
     throw new Error(payload?.error || `Request failed (HTTP ${response.status})`);
@@ -392,9 +403,21 @@ function renderEvents(node, events, limit) {
   node.replaceChildren(...mergeEvents(events, limit).map(eventRow));
 }
 
+/**
+ * Normalizes a MAC typed in any common form (colon, dash, Cisco dot, bare hex, any case) to lowercase
+ * colon format; input that is not a full MAC is lowercased with dashes turned into colons.
+ */
+function normalizeMac(value) {
+  const raw = String(value ?? "").trim().toLowerCase();
+  const hex = raw.replace(/[^0-9a-f]/g, "");
+  if (hex.length === 12 && /^[0-9a-f:.-]+$/.test(raw)) return hex.match(/../g).join(":");
+  return raw.replace(/-/g, ":");
+}
+
+/** Reports whether a live event passes the current Events filters. */
 function matchesEvent(event) {
   const { mac, type } = state.eventFilters;
-  return (!type || type === event.type) && (!mac || mac.toLowerCase() === event.mac?.toLowerCase());
+  return (!type || type === event.type) && (!mac || normalizeMac(mac) === normalizeMac(event.mac));
 }
 
 async function loadEvents() {
@@ -419,10 +442,24 @@ function field([name, label, type, min], values) {
     control.min = String(min);
     control.required = true;
   }
-  if (type === "password") control.autocomplete = "off";
+  if (type === "password") control.autocomplete = "new-password";
   const labelNode = el("span", "", label);
-  if (type === "checkbox") return el("label", "check", control, labelNode);
-  return el("label", type === "textarea" ? "field wide" : "field", labelNode, control);
+  const node = type === "checkbox" ? el("label", "check", control, labelNode)
+    : el("label", type === "textarea" ? "field wide" : "field", labelNode, control);
+  syncSecretField(node, control, values);
+  return node;
+}
+
+/** Shows the "configured" placeholder on write-only secret inputs and only offers "remove" when a secret is stored. */
+function syncSecretField(node, control, values) {
+  if (Object.hasOwn(secretFlags, control.name)) {
+    control.value = "";
+    control.placeholder = values[secretFlags[control.name]] ? secretPlaceholder : "";
+  }
+  if (Object.hasOwn(clearFlags, control.name)) {
+    control.checked = false;
+    node.hidden = !values[clearFlags[control.name]];
+  }
 }
 
 function readFields(form, fields) {
@@ -746,6 +783,7 @@ function renderSettings() {
         const input = form.elements.namedItem(name);
         if (type === "checkbox") input.checked = Boolean(state.config[name]);
         else input.value = state.config[name] ?? "";
+        syncSecretField(input.closest("label"), input, state.config);
       }
       message(result, "Settings saved.");
     } catch (error) {
@@ -810,8 +848,24 @@ function onLiveEvent(event) {
   }
 }
 
+/** Closes the live event stream and cancels any pending reconnect. */
+function stopLive() {
+  clearTimeout(liveRetry);
+  liveStream?.close();
+  liveStream = null;
+  const live = $("#live");
+  live.dataset.connected = "false";
+  live.lastElementChild.textContent = "Offline";
+}
+
+/**
+ * Opens the /api/sse stream (authenticated by the session cookie). The browser retries dropped streams itself,
+ * but gives up on an error status, so a closed stream re-checks auth and either asks for login or retries later.
+ */
 function connectLive() {
+  if (liveStream) return;
   const stream = new EventSource("/api/sse");
+  liveStream = stream;
   const live = $("#live");
   const setConnection = (connected) => {
     live.dataset.connected = String(connected);
@@ -822,7 +876,15 @@ function connectLive() {
     loadStats();
     refreshAfterScan();
   });
-  stream.addEventListener("error", () => setConnection(false));
+  stream.addEventListener("error", () => {
+    setConnection(false);
+    if (stream.readyState !== EventSource.CLOSED || liveStream !== stream) return;
+    liveStream = null;
+    api("/auth/status").then((status) => {
+      if (status?.authRequired && !status.authenticated) requireLogin();
+      else liveRetry = setTimeout(connectLive, 5000);
+    }).catch(() => { liveRetry = setTimeout(connectLive, 5000); });
+  });
   const handlers = {
     stats: (stats) => {
       statsRequest += 1;
@@ -857,7 +919,61 @@ function connectLive() {
   stream.addEventListener("message", (event) => dispatch(null, event));
 }
 
+/** Stops live updates and shows the modal login dialog (no-op if it is already open). */
+function requireLogin() {
+  const dialog = $("#login-dialog");
+  if (dialog.open) return;
+  stopLive();
+  $("#logout-button").hidden = true;
+  message($("#login-message"), "");
+  dialog.showModal();
+  $("#login-password").focus();
+}
+
+/** Posts the password to /api/login; on success closes the dialog and starts the dashboard. */
+async function submitLogin(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const input = $("#login-password");
+  setFormDisabled(form, true);
+  message($("#login-message"), "Signing in…");
+  try {
+    await api("/login", "POST", { password: input.value });
+    input.value = "";
+    $("#login-dialog").close();
+    $("#logout-button").hidden = false;
+    start();
+  } catch (error) {
+    message($("#login-message"), error.message, true);
+  } finally {
+    setFormDisabled(form, false);
+    if ($("#login-dialog").open) input.focus();
+  }
+}
+
+/** Clears the session cookie and reloads so no dashboard data stays on screen. */
+async function logout() {
+  try {
+    await api("/logout", "POST");
+  } finally {
+    window.location.reload();
+  }
+}
+
+/** Loads the dashboard data for the current view and connects the live stream. */
+function start() {
+  loadStats();
+  selectView(state.view);
+  connectLive();
+}
+
+/** Builds static UI controls and wires event handlers; runs once before any data loads. */
 function initialize() {
+  const loginDialog = $("#login-dialog");
+  $("#login-form").addEventListener("submit", submitLogin);
+  // The login modal cannot be dismissed with Escape while the API is locked.
+  loginDialog.addEventListener("cancel", (event) => event.preventDefault());
+  $("#logout-button").addEventListener("click", logout);
   for (const [label, , filter, tone] of kpis) {
     const card = button("", "kpi", () => selectFilter(filter));
     card.dataset.filter = filter;
@@ -901,7 +1017,7 @@ function initialize() {
   $("#event-filters").addEventListener("submit", (event) => {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
-    state.eventFilters = { mac: fields.get("mac").trim(), type: fields.get("type") };
+    state.eventFilters = { mac: normalizeMac(fields.get("mac")), type: fields.get("type") };
     state.events = [];
     listMessage($("#event-list"), "Loading events…");
     loadEvents();
@@ -925,13 +1041,27 @@ function initialize() {
     if (state.view === "presence" && state.history.length) renderHistory();
   });
   setInterval(() => {
+    if (loginDialog.open) return;
     renderScan();
     if (state.stats.scanRunning || $("#live").dataset.connected !== "true") loadStats();
   }, 5000);
   updateFilters();
-  loadDevices();
-  loadStats();
-  connectLive();
 }
 
-initialize();
+/** Initializes the UI, then either starts the dashboard or asks for the password first. */
+async function boot() {
+  initialize();
+  try {
+    const status = await api("/auth/status");
+    $("#logout-button").hidden = !status?.authRequired;
+    if (status?.authRequired && !status.authenticated) {
+      requireLogin();
+      return;
+    }
+  } catch {
+    // Older servers lack /auth/status; any real auth failure still surfaces as a 401 below.
+  }
+  start();
+}
+
+boot();

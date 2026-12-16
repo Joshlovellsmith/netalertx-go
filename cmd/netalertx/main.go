@@ -7,6 +7,7 @@ import (
 	"log"
 	"os/signal"
 	"runtime"
+	"sync"
 	"syscall"
 
 	"github.com/Joshlovellsmith/netalertx-go/internal/api"
@@ -27,7 +28,7 @@ func main() {
 func run() error {
 	var (
 		configPath = flag.String("config", "", "path to config.json (default: OS data dir)")
-		listen     = flag.String("listen", "", "override listen address (e.g. 0.0.0.0)")
+		listen     = flag.String("listen", "", "override listen address (e.g. 127.0.0.1 or 0.0.0.0)")
 		port       = flag.Int("port", 0, "override HTTP port (default 20211)")
 		scanOnce   = flag.Bool("scan-once", false, "run a single scan and exit")
 	)
@@ -79,15 +80,27 @@ func run() error {
 		return nil
 	}
 
-	go engine.Start(ctx)
+	engineCtx, cancelEngine := context.WithCancel(ctx)
+	var engineWG sync.WaitGroup
+	engineWG.Add(1)
+	go func() {
+		defer engineWG.Done()
+		engine.Start(engineCtx)
+	}()
 
 	srv := api.NewServer(cfgMgr, st, engine, notifier, ouiDB, broker, web.StaticFS())
 	addr := fmt.Sprintf("%s:%d", cfg.ListenAddr, cfg.Port)
 	log.Printf("NetAlertX-Go starting on http://%s (%s/%s, %d OUI entries, arp-scan=%v, db=%s)",
 		addr, runtime.GOOS, runtime.GOARCH, ouiDB.Count(), scanner.ArpScanAvailable(), cfg.DBPath)
 
-	if err := srv.ListenAndServe(ctx, addr); err != nil {
-		return fmt.Errorf("server error: %w", err)
+	srvErr := srv.ListenAndServe(ctx, addr)
+	// Stop the scanner loop and wait for any in-flight scan to finish BEFORE
+	// deferred notifier.Wait() and st.Close() run.
+	cancelEngine()
+	engineWG.Wait()
+
+	if srvErr != nil {
+		return fmt.Errorf("server error: %w", srvErr)
 	}
 	log.Printf("NetAlertX-Go shut down cleanly")
 	return nil

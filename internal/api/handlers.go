@@ -1,10 +1,14 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -241,7 +245,8 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "scanner engine unavailable")
 		return
 	}
-	summary, err := s.engine.TriggerScan(r.Context())
+	// Detach from the request so closing the tab never aborts a scan mid-reconcile.
+	summary, err := s.engine.TriggerScan(context.WithoutCancel(r.Context()))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -249,21 +254,88 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, summary)
 }
 
-// publicConfig returns c with the UI password removed; PUT never writes Password, so the UI round-trip is unaffected.
-func publicConfig(c config.Config) config.Config {
-	c.Password = ""
-	return c
+// configView is the API shape of the config: secrets are write-only, shadowed by empty omitempty fields
+// and replaced with has* indicators.
+type configView struct {
+	config.Config
+	APIToken       string `json:"apiToken,omitempty"`
+	Password       string `json:"password,omitempty"`
+	WebhookAuth    string `json:"webhookAuth,omitempty"`
+	NtfyToken      string `json:"ntfyToken,omitempty"`
+	HasPassword    bool   `json:"hasPassword"`
+	HasWebhookAuth bool   `json:"hasWebhookAuth"`
+	HasNtfyToken   bool   `json:"hasNtfyToken"`
 }
 
-// handleGetConfig returns the current configuration without the UI password.
+// publicConfig returns c with every secret redacted and replaced by a presence flag.
+func publicConfig(c config.Config) configView {
+	v := configView{
+		HasPassword:    c.Password != "",
+		HasWebhookAuth: c.WebhookAuth != "",
+		HasNtfyToken:   c.NtfyToken != "",
+	}
+	c.APIToken, c.Password, c.WebhookAuth, c.NtfyToken = "", "", "", ""
+	v.Config = c
+	return v
+}
+
+// configUpdate is the PUT /api/config body; empty secrets keep the stored value unless the clear flag is set.
+type configUpdate struct {
+	config.Config
+	ClearWebhookAuth bool `json:"clearWebhookAuth"`
+	ClearNtfyToken   bool `json:"clearNtfyToken"`
+}
+
+// validateConfigUpdate trims and checks subnets and notification URLs, returning a client-facing error.
+func validateConfigUpdate(u *configUpdate) error {
+	if u.Subnets != nil {
+		subnets := make([]string, 0, len(u.Subnets))
+		for _, raw := range u.Subnets {
+			sn := strings.TrimSpace(raw)
+			if sn == "" {
+				continue
+			}
+			if _, err := netip.ParsePrefix(sn); err != nil {
+				return fmt.Errorf("invalid subnet %q: use CIDR notation such as 192.168.1.0/24", sn)
+			}
+			subnets = append(subnets, sn)
+		}
+		u.Subnets = subnets
+	}
+	u.WebhookURL = strings.TrimSpace(u.WebhookURL)
+	u.NtfyURL = strings.TrimSpace(u.NtfyURL)
+	if !validHTTPURL(u.WebhookURL) {
+		return errors.New("webhookURL must be an http or https URL with a host")
+	}
+	if !validHTTPURL(u.NtfyURL) {
+		return errors.New("ntfyURL must be an http or https URL with a host")
+	}
+	return nil
+}
+
+// validHTTPURL reports whether s is empty or an absolute http/https URL with a host.
+func validHTTPURL(s string) bool {
+	if s == "" {
+		return true
+	}
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// handleGetConfig returns the current configuration with secrets redacted.
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, publicConfig(s.cfgMgr.Get()))
 }
 
+// handleUpdateConfig validates and applies the user-editable settings; server, storage and auth fields are never written.
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	var incoming config.Config
+	var incoming configUpdate
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&incoming); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if err := validateConfigUpdate(&incoming); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	err := s.cfgMgr.Update(func(c *config.Config) {
@@ -294,11 +366,20 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		c.NotifyNewDevice = incoming.NotifyNewDevice
 		c.NotifyDeviceDown = incoming.NotifyDeviceDown
 		c.NotifyIPChange = incoming.NotifyIPChange
-		c.WebhookURL = strings.TrimSpace(incoming.WebhookURL)
-		c.WebhookAuth = strings.TrimSpace(incoming.WebhookAuth)
-		c.NtfyURL = strings.TrimSpace(incoming.NtfyURL)
+		c.WebhookURL = incoming.WebhookURL
+		c.NtfyURL = incoming.NtfyURL
 		c.NtfyTopic = strings.TrimSpace(incoming.NtfyTopic)
-		c.NtfyToken = strings.TrimSpace(incoming.NtfyToken)
+		// Secrets are write-only: blank keeps the stored value, the clear flag removes it.
+		if v := strings.TrimSpace(incoming.WebhookAuth); v != "" {
+			c.WebhookAuth = v
+		} else if incoming.ClearWebhookAuth {
+			c.WebhookAuth = ""
+		}
+		if v := strings.TrimSpace(incoming.NtfyToken); v != "" {
+			c.NtfyToken = v
+		} else if incoming.ClearNtfyToken {
+			c.NtfyToken = ""
+		}
 		c.MacOSNotify = incoming.MacOSNotify
 	})
 	if err != nil {

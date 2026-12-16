@@ -94,7 +94,7 @@ func TestNetTools_InputValidationAndPortCap(t *testing.T) {
 		}
 	}()
 	port := ln.Addr().(*net.TCPAddr).Port
-	res, err := PortScan(context.Background(), "127.0.0.1", []int{port})
+	res, err := PortScan(context.Background(), "127.0.0.1", []int{port, port})
 	if err != nil {
 		t.Fatalf("PortScan failed: %v", err)
 	}

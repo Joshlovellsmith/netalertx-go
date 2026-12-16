@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -42,6 +43,19 @@ func sampleDevice(mac string) model.Device {
 func TestOpenPragmasAndSchema(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
+	info, err := os.Stat(s.path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatal(info, err)
+	}
+	// Force database/sql to replace the connection used for migration.
+	s.db.SetMaxIdleConns(0)
+	s.db.SetMaxIdleConns(1)
+	for name, want := range map[string]int{"synchronous": 1, "temp_store": 2} {
+		var got int
+		if err := s.db.QueryRowContext(ctx, "PRAGMA "+name).Scan(&got); err != nil || got != want {
+			t.Fatal(name, got, err)
+		}
+	}
 	var mode string
 	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
 		t.Fatalf("journal_mode = %q, %v", mode, err)
@@ -481,5 +495,74 @@ func TestConcurrentAccess(t *testing.T) {
 	}
 	if evs, _ := s.ListEvents(ctx, "", "", 0); len(evs) != 20 {
 		t.Fatalf("events = %d", len(evs))
+	}
+}
+
+func TestPresenceProtectsUserEditsAndArchive(t *testing.T) {
+	s, ctx := openTest(t), t.Context()
+	d := sampleDevice("00:11:22:33:44:55")
+	events := []model.Event{{Type: model.EventNewDevice}}
+	got, err := s.ApplyPresenceTransition(ctx, d.MAC, d, "open", events, true, baseTime)
+	if err != nil || len(got) != 1 || got[0].ID == 0 {
+		t.Fatal(got, err)
+	}
+	edited, err := s.UpdateDevice(ctx, d.MAC, model.DeviceUpdate{
+		CustomName: ptr("edited"), Owner: ptr("owner"), Type: ptr("phone"), Comments: ptr("notes"),
+		IsFavorite: ptr(true), IsNew: ptr(false), AlertEvents: ptr(false), AlertDown: ptr(false), StaticIP: ptr(false),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.LastIP = "192.168.1.11"
+	edited.LastIP = d.LastIP
+	if _, err := s.ApplyPresenceTransition(ctx, d.MAC, d, "open", nil, true, baseTime); err != nil {
+		t.Fatal(err)
+	}
+	if row, err := s.GetDevice(ctx, d.MAC); err != nil || *row != *edited {
+		t.Fatal(row, err)
+	}
+	archived, err := s.UpdateDevice(ctx, d.MAC, model.DeviceUpdate{IsArchived: ptr(true)})
+	if err != nil || !archived.IsArchived || archived.Status != model.StatusOffline || archived.MissedScans != 0 {
+		t.Fatal(archived, err)
+	}
+	for _, observed := range []bool{true, false} {
+		if out, err := s.ApplyPresenceTransition(ctx, d.MAC, d, "open", events, observed, baseTime); err != nil || out != nil {
+			t.Fatal(out, err)
+		}
+	}
+	if sessions, err := s.ListSessions(ctx, d.MAC, 10); err != nil || len(sessions) != 1 || sessions[0].EndedAt == nil {
+		t.Fatal(sessions, err)
+	}
+	if rows, err := s.ListEvents(ctx, d.MAC, "", 10); err != nil || len(rows) != 1 || rows[0].ID != got[0].ID {
+		t.Fatal(rows, err)
+	}
+	if err := s.DeleteDevice(ctx, d.MAC); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := s.ApplyPresenceTransition(ctx, d.MAC, d, "close", events, false, baseTime); err != nil || out != nil {
+		t.Fatal(out, err)
+	}
+	if _, err := s.GetDevice(ctx, d.MAC); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+}
+
+func TestPresenceRollsBackWholeEventBatch(t *testing.T) {
+	s, ctx := openTest(t), t.Context()
+	d := sampleDevice("00:11:22:33:44:55")
+	_, err := s.db.ExecContext(ctx, `CREATE TRIGGER fail_event BEFORE INSERT ON events WHEN NEW.details='fail'
+	BEGIN SELECT RAISE(ABORT,'forced failure'); END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := []model.Event{{Type: model.EventConnected}, {Type: model.EventIPChanged, Details: "fail"}}
+	if out, err := s.ApplyPresenceTransition(ctx, d.MAC, d, "open", events, true, baseTime); err == nil || out != nil {
+		t.Fatal(out, err)
+	}
+	for _, table := range []string{"devices", "sessions", "events"} {
+		var n int
+		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&n); err != nil || n != 0 {
+			t.Fatal(table, n, err)
+		}
 	}
 }

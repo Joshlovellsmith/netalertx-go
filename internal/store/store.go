@@ -105,13 +105,7 @@ CREATE TABLE IF NOT EXISTS online_history (
 );
 `
 
-var pragmas = []string{
-	"PRAGMA journal_mode=WAL",
-	"PRAGMA synchronous=NORMAL",
-	"PRAGMA busy_timeout=5000",
-	"PRAGMA foreign_keys=ON",
-	"PRAGMA temp_store=MEMORY",
-}
+const pragmas = "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=temp_store(MEMORY)"
 
 // Open opens (creating if needed) the SQLite database at dbPath and migrates its schema.
 func Open(dbPath string) (*Store, error) {
@@ -123,20 +117,24 @@ func Open(dbPath string) (*Store, error) {
 			return nil, fmt.Errorf("store: create data dir: %w", err)
 		}
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", dbPath+pragmas)
 	if err != nil {
 		return nil, fmt.Errorf("store: open: %w", err)
 	}
-	// A single connection serializes writers and keeps per-connection PRAGMAs in effect.
+	// A single connection serializes writers.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
 
 	ctx := context.Background()
-	for _, p := range pragmas {
-		if _, err := db.ExecContext(ctx, p); err != nil {
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: connect: %w", err)
+	}
+	if dbPath != ":memory:" {
+		if err := os.Chmod(dbPath, 0o600); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("store: %s: %w", p, err)
+			return nil, fmt.Errorf("store: restrict permissions: %w", err)
 		}
 	}
 	if _, err := db.ExecContext(ctx, schema); err != nil {
@@ -288,6 +286,13 @@ func (s *Store) GetDevice(ctx context.Context, mac string) (*model.Device, error
 	return &d, nil
 }
 
+const insertDevice = `INSERT INTO devices (` + deviceColumns + `)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+
+type executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
 // UpsertDevice inserts d or replaces every field of the existing row, keeping the earliest first_seen.
 func (s *Store) UpsertDevice(ctx context.Context, d model.Device) error {
 	if d.MAC == "" {
@@ -296,8 +301,7 @@ func (s *Store) UpsertDevice(ctx context.Context, d model.Device) error {
 	if d.Status == "" {
 		d.Status = model.StatusOffline
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO devices (`+deviceColumns+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := s.db.ExecContext(ctx, insertDevice+`
 		ON CONFLICT(mac) DO UPDATE SET
 			name=excluded.name, custom_name=excluded.custom_name, owner=excluded.owner,
 			type=excluded.type, vendor=excluded.vendor, last_ip=excluded.last_ip,
@@ -313,12 +317,76 @@ func (s *Store) UpsertDevice(ctx context.Context, d model.Device) error {
 			comments=excluded.comments, source=excluded.source,
 			hostname_dns=excluded.hostname_dns, hostname_mdns=excluded.hostname_mdns,
 			hostname_nbns=excluded.hostname_nbns, open_ports=excluded.open_ports,
-			missed_scans=excluded.missed_scans`,
-		d.MAC, d.Name, d.CustomName, d.Owner, d.Type, d.Vendor, d.LastIP, d.IPv6, d.Interface,
+			missed_scans=excluded.missed_scans`, deviceArgs(d)...)
+	return err
+}
+
+func deviceArgs(d model.Device) []any {
+	return []any{d.MAC, d.Name, d.CustomName, d.Owner, d.Type, d.Vendor, d.LastIP, d.IPv6, d.Interface,
 		toMillis(d.FirstSeen), toMillis(d.LastSeen), string(d.Status), d.IsNew, d.IsFavorite,
 		d.IsArchived, d.IsRandomMAC, d.AlertEvents, d.AlertDown, d.StaticIP, d.Comments, d.Source,
-		d.HostnameDNS, d.HostnameMDNS, d.HostnameNBNS, d.OpenPorts, d.MissedScans)
-	return err
+		d.HostnameDNS, d.HostnameMDNS, d.HostnameNBNS, d.OpenPorts, d.MissedScans}
+}
+
+// ApplyPresenceTransition commits scanner-owned fields, session and events together.
+// Archived rows and missed observations of deleted rows have no side effects.
+func (s *Store) ApplyPresenceTransition(ctx context.Context, mac string, d model.Device, sessionAction string, events []model.Event, isObserved bool, now time.Time) ([]model.Event, error) {
+	if mac == "" {
+		return nil, errors.New("store: device MAC is required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var res sql.Result
+	if isObserved {
+		d.MAC = mac
+		res, err = tx.ExecContext(ctx, insertDevice+`
+			ON CONFLICT(mac) DO UPDATE SET
+			name=excluded.name, vendor=excluded.vendor, last_ip=excluded.last_ip,
+			ipv6=excluded.ipv6, interface=excluded.interface, last_seen=excluded.last_seen,
+			status=excluded.status, is_random_mac=excluded.is_random_mac, source=excluded.source,
+			hostname_dns=excluded.hostname_dns, hostname_mdns=excluded.hostname_mdns,
+			hostname_nbns=excluded.hostname_nbns, missed_scans=excluded.missed_scans
+			WHERE devices.is_archived = 0`, deviceArgs(d)...)
+	} else {
+		res, err = tx.ExecContext(ctx, "UPDATE devices SET status=?, missed_scans=? WHERE mac=? AND is_archived=0", d.Status, d.MissedScans, mac)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return nil, err
+	}
+	switch sessionAction {
+	case "open":
+		err = openSession(ctx, tx, mac, d.LastIP, now)
+	case "close":
+		err = closeOpenSession(ctx, tx, mac, now)
+	case "none", "":
+	default:
+		return nil, fmt.Errorf("store: invalid session action %q", sessionAction)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var committed []model.Event
+	for _, ev := range events {
+		ev.MAC = mac
+		if ev.Timestamp.IsZero() {
+			ev.Timestamp = now
+		}
+		ev.ID, err = insertEvent(ctx, tx, ev)
+		if err != nil {
+			return nil, err
+		}
+		committed = append(committed, ev)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return committed, nil
 }
 
 // UpdateDevice applies the non-nil fields of upd to mac and returns the updated device.
@@ -350,14 +418,31 @@ func (s *Store) UpdateDevice(ctx context.Context, mac string, upd model.DeviceUp
 	addBool("static_ip", upd.StaticIP)
 
 	if len(sets) > 0 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		archive := upd.IsArchived != nil && *upd.IsArchived
+		if archive {
+			sets = append(sets, "status = 'offline'", "missed_scans = 0")
+		}
 		args = append(args, mac)
 		//nolint:gosec // G202: static column assignments with bound ? parameters.
-		res, err := s.db.ExecContext(ctx, "UPDATE devices SET "+strings.Join(sets, ", ")+" WHERE mac = ?", args...)
+		res, err := tx.ExecContext(ctx, "UPDATE devices SET "+strings.Join(sets, ", ")+" WHERE mac = ?", args...)
 		if err != nil {
 			return nil, err
 		}
 		if n, err := res.RowsAffected(); err == nil && n == 0 {
 			return nil, sql.ErrNoRows
+		}
+		if archive {
+			if err := closeOpenSession(ctx, tx, mac, time.Now()); err != nil {
+				return nil, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
 		}
 	}
 	return s.GetDevice(ctx, mac)
@@ -406,10 +491,14 @@ func (s *Store) ListAllDevicesMap(ctx context.Context) (map[string]model.Device,
 
 // InsertEvent stores ev (timestamp defaults to now) and returns its new ID.
 func (s *Store) InsertEvent(ctx context.Context, ev model.Event) (int64, error) {
+	return insertEvent(ctx, s.db, ev)
+}
+
+func insertEvent(ctx context.Context, db executor, ev model.Event) (int64, error) {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO events (mac, device_name, ip, type, details, timestamp, pending)
+	res, err := db.ExecContext(ctx, `INSERT INTO events (mac, device_name, ip, type, details, timestamp, pending)
 		VALUES (?,?,?,?,?,?,?)`,
 		ev.MAC, ev.DeviceName, ev.IP, string(ev.Type), ev.Details, toMillis(ev.Timestamp), ev.Pending)
 	if err != nil {
@@ -460,10 +549,14 @@ func (s *Store) ListEvents(ctx context.Context, mac string, eventType string, li
 
 // OpenSession starts a session for mac unless one is already open (idempotent).
 func (s *Store) OpenSession(ctx context.Context, mac, ip string, startedAt time.Time) error {
+	return openSession(ctx, s.db, mac, ip, startedAt)
+}
+
+func openSession(ctx context.Context, db executor, mac, ip string, startedAt time.Time) error {
 	if startedAt.IsZero() {
 		startedAt = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions (mac, ip, started_at)
+	_, err := db.ExecContext(ctx, `INSERT INTO sessions (mac, ip, started_at)
 		SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE mac = ? AND ended_at IS NULL)`,
 		mac, ip, toMillis(startedAt), mac)
 	return err
@@ -471,11 +564,15 @@ func (s *Store) OpenSession(ctx context.Context, mac, ip string, startedAt time.
 
 // CloseOpenSession ends any open session for mac at endedAt and records its duration.
 func (s *Store) CloseOpenSession(ctx context.Context, mac string, endedAt time.Time) error {
+	return closeOpenSession(ctx, s.db, mac, endedAt)
+}
+
+func closeOpenSession(ctx context.Context, db executor, mac string, endedAt time.Time) error {
 	if endedAt.IsZero() {
 		endedAt = time.Now().UTC()
 	}
 	end := toMillis(endedAt)
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions
+	_, err := db.ExecContext(ctx, `UPDATE sessions
 		SET ended_at = max(?, started_at), duration_s = max(0, (? - started_at) / 1000)
 		WHERE mac = ? AND ended_at IS NULL`, end, end, mac)
 	return err

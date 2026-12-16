@@ -40,12 +40,12 @@ func Ping(ctx context.Context, host string) (PingResult, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	wait := "1"
+	ping, wait := "ping", "1"
 	if runtime.GOOS == "darwin" {
-		wait = "1000"
+		ping, wait = "/sbin/ping", "1000"
 	}
 	start := time.Now()
-	b, err := exec.CommandContext(ctx, "ping", "-n", "-c", "1", "-W", wait, host).CombinedOutput()
+	b, err := exec.CommandContext(ctx, ping, "-n", "-c", "1", "-W", wait, host).CombinedOutput()
 	r.Output = strings.TrimSpace(string(b))
 	r.DurationMS = time.Since(start).Milliseconds()
 	r.Reachable = err == nil
@@ -113,8 +113,10 @@ func PortScan(ctx context.Context, host string, ports []int) ([]PortResult, erro
 	defer cancel()
 
 	jobs := make(chan int, len(ports))
+	seen := make(map[int]bool)
 	for _, p := range ports {
-		if p > 0 && p <= 65535 {
+		if p > 0 && p <= 65535 && !seen[p] {
+			seen[p] = true
 			jobs <- p
 		}
 	}
@@ -167,17 +169,62 @@ func magicPacket(mac string) ([102]byte, error) {
 	return packet, nil
 }
 
+func directedBroadcast(raw string) (net.IP, net.IP) {
+	ip, network, err := net.ParseCIDR(raw)
+	if err != nil || ip.To4() == nil {
+		return nil, nil
+	}
+	ones, bits := network.Mask.Size()
+	if bits != 32 || ones > 30 {
+		return nil, nil
+	}
+	broadcast := network.IP.To4()
+	for i := range broadcast {
+		broadcast[i] |= ^network.Mask[i]
+	}
+	return ip, broadcast
+}
+
 func WakeOnLAN(mac string) error {
 	packet, err := magicPacket(mac)
 	if err != nil {
 		return err
 	}
-	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4bcast, Port: 9})
+	ifaces, _ := DiscoverInterfaces(nil)
+	var failures []error
+	sent := false
+	for _, iface := range ifaces {
+		if iface.Skipped {
+			continue
+		}
+		for _, raw := range iface.CIDRs {
+			ip, broadcast := directedBroadcast(raw)
+			if broadcast == nil {
+				continue
+			}
+			if err := sendMagicPacket(ip, broadcast, packet[:]); err != nil {
+				failures = append(failures, err)
+			} else {
+				sent = true
+			}
+		}
+	}
+	if err := sendMagicPacket(nil, net.IPv4bcast, packet[:]); err != nil && !sent {
+		return errors.Join(append(failures, err)...)
+	}
+	return nil
+}
+
+func sendMagicPacket(src, dst net.IP, packet []byte) error {
+	conn, err := net.DialUDP("udp4", &net.UDPAddr{IP: src}, &net.UDPAddr{IP: dst, Port: 9})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-	_, err = conn.Write(packet[:])
+	if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return err
+	}
+	_, err = conn.Write(packet)
 	return err
 }
 

@@ -40,7 +40,7 @@ func TestLoadCreatesDefaultFileWhenMissing(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	c := m.Get()
-	if c.Port != 20211 || c.ListenAddr != "0.0.0.0" || c.ScanIntervalSec != 60 || c.OfflineGraceScans != 2 {
+	if c.Port != 20211 || c.ListenAddr != "127.0.0.1" || c.ScanIntervalSec != 60 || c.OfflineGraceScans != 2 {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
 	if len(c.APIToken) != 48 {
@@ -218,6 +218,19 @@ func TestUpdateEnforcesMinimumsAndPersists(t *testing.T) {
 	c := m.Get()
 	if c.ScanIntervalSec != 10 || c.OfflineGraceScans != 1 {
 		t.Fatalf("minimums not enforced: %+v", c)
+	}
+	if err := m.Update(func(c *Config) {
+		c.ScanIntervalSec, c.OfflineGraceScans = 1_000_000, 500
+		c.EventRetentionDays, c.HistoryRetentionDay = 99_999, 0
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if c := m.Get(); c.ScanIntervalSec != 86400 || c.OfflineGraceScans != 100 ||
+		c.EventRetentionDays != 3650 || c.HistoryRetentionDay != 1 {
+		t.Fatalf("bounds not enforced: %+v", c)
+	}
+	if err := m.Update(func(c *Config) { c.ScanIntervalSec, c.OfflineGraceScans = 3, -5 }); err != nil {
+		t.Fatal(err)
 	}
 	disk := readDisk(t, path)
 	if disk.ScanIntervalSec != 10 || disk.OfflineGraceScans != 1 || disk.WebhookURL != "https://example.invalid/hook" {

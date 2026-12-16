@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"strings"
 	"time"
 
 	"github.com/Joshlovellsmith/netalertx-go/internal/model"
@@ -126,6 +127,14 @@ func TransitionPresence(current model.Device, exists bool, in PresenceInput) Pre
 	}
 }
 
+func knownVendor(v string) string {
+	lower := strings.ToLower(strings.TrimSpace(v))
+	if lower == "(unknown)" || strings.HasPrefix(lower, "(unknown:") {
+		return ""
+	}
+	return v
+}
+
 func transitionObserved(d model.Device, from PresenceState, in PresenceInput) PresenceTransition {
 	o := in.Observation
 	oldIP := d.LastIP
@@ -153,7 +162,7 @@ func transitionObserved(d model.Device, from PresenceState, in PresenceInput) Pr
 	if o.IP != "" {
 		if oldIP != "" && oldIP != o.IP {
 			events = append(events, model.EventIPChanged)
-			d.HostnameDNS = ""
+			d.HostnameDNS, d.HostnameMDNS, d.HostnameNBNS = "", "", ""
 		}
 		d.LastIP = o.IP
 		if in.HostnameDNS != "" {
@@ -172,8 +181,9 @@ func transitionObserved(d model.Device, from PresenceState, in PresenceInput) Pr
 	if o.Hostname != "" {
 		d.Name = o.Hostname
 	}
-	if o.Vendor != "" {
-		d.Vendor = o.Vendor
+	d.Vendor = knownVendor(d.Vendor)
+	if vendor := knownVendor(o.Vendor); vendor != "" {
+		d.Vendor = vendor
 	}
 	if d.Vendor == "" && in.LookupVendor != nil {
 		d.Vendor = in.LookupVendor(d.MAC)

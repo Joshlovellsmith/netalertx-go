@@ -86,6 +86,9 @@ func (e *testEnv) do(t *testing.T, method, target, body string, hdr ...string) *
 		rdr = strings.NewReader(body)
 	}
 	req := httptest.NewRequest(method, target, rdr)
+	if isMutating(method) {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	for i := 0; i+1 < len(hdr); i += 2 {
 		req.Header.Set(hdr[i], hdr[i+1])
 	}
@@ -195,7 +198,9 @@ func TestAPIHealthStatsAndDeviceCRUD(t *testing.T) {
 
 	body := bytes.NewBufferString(`{"customName":"Joshua Mac Mini","isFavorite":true,"isNew":false}`)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest("PATCH", "/api/devices/aa:bb:cc:11:22:33", body))
+	patch := httptest.NewRequest("PATCH", "/api/devices/aa:bb:cc:11:22:33", body)
+	patch.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(rec, patch)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("patch expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -294,7 +299,7 @@ func TestAuthEnforcement(t *testing.T) {
 		{"token without Bearer prefix", "/api/devices", []string{"Authorization", token}, 401},
 		{"password as bearer", "/api/devices", []string{"Authorization", "Bearer hunter2"}, 401},
 		{"bearer", "/api/devices", []string{"Authorization", "Bearer " + token}, 200},
-		{"query token", "/api/devices?token=" + token, nil, 200},
+		{"query token no longer accepted", "/api/devices?token=" + token, nil, 401},
 		{"wrong query token", "/api/devices?token=nope", nil, 401},
 		{"empty query token", "/api/devices?token=", nil, 401},
 		{"device detail", "/api/devices/" + macA, nil, 401},
@@ -492,7 +497,8 @@ func TestPatchDeviceBodies(t *testing.T) {
 		t.Fatalf("patch: %d %s", rec.Code, rec.Body.String())
 	}
 	dev = decode[model.Device](t, rec)
-	if dev.MAC != macA || dev.Status != model.StatusOnline || dev.LastIP != "192.168.1.50" || dev.Owner != "me" || !dev.IsArchived {
+	// Status is read-only via PATCH (archiving may reset it to offline, but never to the posted "down").
+	if dev.MAC != macA || dev.Status == model.StatusDown || dev.LastIP != "192.168.1.50" || dev.Owner != "me" || !dev.IsArchived {
 		t.Fatalf("unexpected patch result: %+v", dev)
 	}
 
@@ -982,6 +988,9 @@ func TestConcurrentStressRace(t *testing.T) {
 						body = strings.NewReader(r.body)
 					}
 					req, _ := http.NewRequest(r.method, ts.URL+r.path, body)
+					if body != nil {
+						req.Header.Set("Content-Type", "application/json")
+					}
 					resp, err := client.Do(req)
 					if err != nil {
 						errs <- err
