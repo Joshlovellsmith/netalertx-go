@@ -14,6 +14,7 @@
     - Built-in CLI subcommands (`netalertx status|devices|device|events|scan|wan|wol|ping|portscan|dns|backup|oui-refresh`, all supporting `--json` and auto token discovery).
     - Built-in Streamable HTTP MCP JSON-RPC 2.0 endpoint at `POST /mcp` exposing 13 tools (`list_devices`, `get_device`, `add_device`, `update_device`, `bulk_update_devices`, `list_events`, `get_stats`, `get_wan_status`, `trigger_scan`, `wake_on_lan`, `ping_host`, `port_scan`, `dns_lookup`).
 - **Verification & CI**: `make verify` (`gofmt`, `go vet`, `GOOS=darwin GOARCH=arm64 go vet`, `golangci-lint` v2 [0 issues], `go test -race ./...`, `deadcode` [0 unreachable], `node --check`, cross-builds, headless Chromium `ui-smoke`) + `make fuzz` + dual Ubuntu & `macos-15` (arm64) CI.
+- **Documentation**: `README.md` (benchmarks, architecture, Mermaid state machine, quick start), `docs/DEPLOYMENT_MACOS.md` (macOS LaunchDaemon install/LAN/rollback/migration runbook), `docs/AGENT_MCP.md` (CLI + 13-tool MCP server reference).
 
 ## Next Steps
 - Deploy clean `bin/netalertx-darwin-arm64` to Mac mini (`joshuas-mac-mini-5`) via `./packaging/macos/install-macos.sh`.
