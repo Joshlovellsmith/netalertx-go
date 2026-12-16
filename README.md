@@ -134,3 +134,9 @@ make vuln          # govulncheck call-graph vulnerability scan
 ```
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the full verification suite on both `ubuntu-latest` and native `macos-15` (Apple Silicon).
+
+## License & Attribution
+
+Licensed under the [GNU General Public License v3.0](LICENSE).
+
+`netalertx-go` is an independent Go rewrite inspired by [NetAlertX](https://github.com/jokob-sk/NetAlertX) (GPL-3.0). It is not affiliated with or endorsed by the upstream NetAlertX project. OUI vendor data is sourced from the public IEEE Registration Authority MA-L registry.
