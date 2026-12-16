@@ -49,6 +49,20 @@ type Config struct {
 	NtfyTopic        string `json:"ntfyTopic,omitempty"`
 	NtfyToken        string `json:"ntfyToken,omitempty"`
 	MacOSNotify      bool   `json:"macOSNotify"`
+
+	// Integrations / Plugins
+	AsusEnabled        bool   `json:"asusEnabled"`
+	AsusURL            string `json:"asusURL,omitempty"`
+	AsusUsername       string `json:"asusUsername,omitempty"`
+	AsusPassword       string `json:"asusPassword,omitempty"`
+	AsusInsecureTLS    bool   `json:"asusInsecureTLS"`
+	AdGuardEnabled     bool   `json:"adguardEnabled"`
+	AdGuardURL         string `json:"adguardURL,omitempty"`
+	AdGuardUsername    string `json:"adguardUsername,omitempty"`
+	AdGuardPassword    string `json:"adguardPassword,omitempty"`
+	AdGuardInsecureTLS bool   `json:"adguardInsecureTLS"`
+	TailscaleEnabled   bool   `json:"tailscaleEnabled"`
+	TailscaleCLIPath   string `json:"tailscaleCLIPath,omitempty"`
 }
 
 // Manager provides thread-safe access and persistence for Config.

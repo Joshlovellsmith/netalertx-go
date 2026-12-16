@@ -262,13 +262,17 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 // and replaced with has* indicators.
 type configView struct {
 	config.Config
-	APIToken       string `json:"apiToken,omitempty"`
-	Password       string `json:"password,omitempty"`
-	WebhookAuth    string `json:"webhookAuth,omitempty"`
-	NtfyToken      string `json:"ntfyToken,omitempty"`
-	HasPassword    bool   `json:"hasPassword"`
-	HasWebhookAuth bool   `json:"hasWebhookAuth"`
-	HasNtfyToken   bool   `json:"hasNtfyToken"`
+	APIToken           string `json:"apiToken,omitempty"`
+	Password           string `json:"password,omitempty"`
+	WebhookAuth        string `json:"webhookAuth,omitempty"`
+	NtfyToken          string `json:"ntfyToken,omitempty"`
+	AsusPassword       string `json:"asusPassword,omitempty"`
+	AdGuardPassword    string `json:"adguardPassword,omitempty"`
+	HasPassword        bool   `json:"hasPassword"`
+	HasWebhookAuth     bool   `json:"hasWebhookAuth"`
+	HasNtfyToken       bool   `json:"hasNtfyToken"`
+	HasAsusPassword    bool   `json:"hasAsusPassword"`
+	HasAdGuardPassword bool   `json:"hasAdGuardPassword"`
 }
 
 // publicConfig returns c with every secret redacted and replaced by a presence flag.
@@ -277,8 +281,12 @@ func publicConfig(c config.Config) configView {
 		HasPassword:    c.Password != "",
 		HasWebhookAuth: c.WebhookAuth != "",
 		HasNtfyToken:   c.NtfyToken != "",
+
+		HasAsusPassword:    c.AsusPassword != "",
+		HasAdGuardPassword: c.AdGuardPassword != "",
 	}
 	c.APIToken, c.Password, c.WebhookAuth, c.NtfyToken = "", "", "", ""
+	c.AsusPassword, c.AdGuardPassword = "", ""
 	v.Config = c
 	return v
 }
@@ -288,6 +296,9 @@ type configUpdate struct {
 	config.Config
 	ClearWebhookAuth bool `json:"clearWebhookAuth"`
 	ClearNtfyToken   bool `json:"clearNtfyToken"`
+
+	ClearAsusPassword    bool `json:"clearAsusPassword,omitempty"`
+	ClearAdGuardPassword bool `json:"clearAdGuardPassword,omitempty"`
 }
 
 // validateConfigUpdate trims and checks subnets and notification URLs, returning a client-facing error.
@@ -314,6 +325,14 @@ func validateConfigUpdate(u *configUpdate) error {
 	if !validHTTPURL(u.NtfyURL) {
 		return errors.New("ntfyURL must be an http or https URL with a host")
 	}
+	u.AsusURL = strings.TrimSpace(u.AsusURL)
+	u.AdGuardURL = strings.TrimSpace(u.AdGuardURL)
+	if !validHTTPURL(u.AsusURL) {
+		return errors.New("asusURL must be an http or https URL with a host")
+	}
+	if !validHTTPURL(u.AdGuardURL) {
+		return errors.New("adguardURL must be an http or https URL with a host")
+	}
 	return nil
 }
 
@@ -324,6 +343,19 @@ func validHTTPURL(s string) bool {
 	}
 	u, err := url.Parse(s)
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// updatedSecret applies a write-only secret update: clear removes it, a non-empty incoming value replaces it,
+// and a blank one keeps the stored value. Passwords are not trimmed, since whitespace can be significant.
+func updatedSecret(stored, incoming string, clear bool) string {
+	switch {
+	case clear:
+		return ""
+	case incoming != "":
+		return incoming
+	default:
+		return stored
+	}
 }
 
 // handleGetConfig returns the current configuration with secrets redacted.
@@ -385,6 +417,18 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			c.NtfyToken = ""
 		}
 		c.MacOSNotify = incoming.MacOSNotify
+		c.AsusEnabled = incoming.AsusEnabled
+		c.AsusURL = incoming.AsusURL
+		c.AsusUsername = strings.TrimSpace(incoming.AsusUsername)
+		c.AsusInsecureTLS = incoming.AsusInsecureTLS
+		c.AsusPassword = updatedSecret(c.AsusPassword, incoming.AsusPassword, incoming.ClearAsusPassword)
+		c.AdGuardEnabled = incoming.AdGuardEnabled
+		c.AdGuardURL = incoming.AdGuardURL
+		c.AdGuardUsername = strings.TrimSpace(incoming.AdGuardUsername)
+		c.AdGuardInsecureTLS = incoming.AdGuardInsecureTLS
+		c.AdGuardPassword = updatedSecret(c.AdGuardPassword, incoming.AdGuardPassword, incoming.ClearAdGuardPassword)
+		c.TailscaleEnabled = incoming.TailscaleEnabled
+		c.TailscaleCLIPath = strings.TrimSpace(incoming.TailscaleCLIPath)
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

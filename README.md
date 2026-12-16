@@ -34,6 +34,10 @@ Measured on-disk against SQLite WAL comparing our Go port against the upstream N
 - **Embedded IEEE OUI Table + Online Refresh**: 38,184 vendors compressed in-binary (364 KB) with on-demand IEEE refresh (`POST /api/oui/refresh`) cached at `0600`, plus automatic Apple Private Wi-Fi (Locally Administered MAC / LAA) badging.
 - **macOS Sleep/Wake Guard**: Detects wall-vs-monotonic clock divergence during host sleep and suppresses false "entire network offline" alert storms on wake.
 - **Public WAN IP Monitor**: Tracks public IPv4 address and internet connectivity (`GET /api/wan`, header pill, alerts on WAN IP change or outage).
+- **Native Go Router & Network Integrations** (configured in **Settings → Integrations**, write-only secrets, failure-safe so a temporary router/service hiccup never causes false offline storms):
+  - **AsusWRT / AsusWRT-Merlin**: Pure-Go HTTP client (`login.cgi` + `get_clientlist()`) importing active clients, router nicknames, and vendors across main LAN, Wi-Fi, and AiMesh nodes.
+  - **AdGuard Home**: Pure-Go REST client (`/control/dhcp/status` + `/control/clients`) importing DHCP leases and enriching LAN device hostnames even when DHCP is handled elsewhere.
+  - **Tailscale**: Parses local `tailscale status --json` (auto-detects macOS `Tailscale.app` and Linux CLI) with deterministic synthetic LAA MACs (`02:73:...`) so online/offline tailnet peers participate in presence, sessions, and alerts.
 
 ### Explicit Presence State Machine
 

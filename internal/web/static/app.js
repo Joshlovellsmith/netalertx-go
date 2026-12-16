@@ -47,8 +47,8 @@ const newDeviceFields = [
 ];
 const settingsSections = [
   ["Scanning", [
-    ["scanIntervalSec", "Scan interval (seconds)", "number", 10],
-    ["offlineGraceScans", "Offline grace scans", "number", 1],
+    ["scanIntervalSec", "Scan interval (seconds)", "number", { min: 10 }],
+    ["offlineGraceScans", "Offline grace scans", "number", { min: 1 }],
     ["activeSweep", "Active sweep", "checkbox"],
     ["useArpScan", "Use arp-scan", "checkbox"],
     ["enableMDNS", "mDNS", "checkbox"],
@@ -57,8 +57,8 @@ const settingsSections = [
     ["sleepWakeGuard", "Sleep/wake guard", "checkbox"],
   ]],
   ["Retention", [
-    ["eventRetentionDays", "Event retention (days)", "number", 1],
-    ["historyRetentionDays", "Presence history retention (days)", "number", 1],
+    ["eventRetentionDays", "Event retention (days)", "number", { min: 1 }],
+    ["historyRetentionDays", "Presence history retention (days)", "number", { min: 1 }],
   ]],
   ["Notifications", [
     ["notifyNewDevice", "New devices", "checkbox"],
@@ -74,9 +74,41 @@ const settingsSections = [
     ["clearNtfyToken", "Remove saved ntfy token", "checkbox"],
   ]],
 ];
+const integrationSections = [
+  ["AsusWRT / Merlin", [
+    ["asusEnabled", "Enable AsusWRT discovery", "checkbox"],
+    ["asusURL", "URL", "text", { placeholder: "http://192.168.1.1" }],
+    ["asusUsername", "Username", "text", { placeholder: "admin" }],
+    ["asusPassword", "Password", "password"],
+    ["clearAsusPassword", "Remove saved AsusWRT password", "checkbox"],
+    ["asusInsecureTLS", "Allow self-signed TLS certificate", "checkbox"],
+  ]],
+  ["AdGuard Home", [
+    ["adguardEnabled", "Enable AdGuard Home discovery", "checkbox"],
+    ["adguardURL", "URL", "text", { placeholder: "http://192.168.1.2:3000" }],
+    ["adguardUsername", "Username", "text", { placeholder: "admin" }],
+    ["adguardPassword", "Password", "password"],
+    ["clearAdGuardPassword", "Remove saved AdGuard password", "checkbox"],
+    ["adguardInsecureTLS", "Allow self-signed TLS certificate", "checkbox"],
+  ]],
+  ["Tailscale", [
+    ["tailscaleEnabled", "Discover online Tailscale peers via local tailscale CLI", "checkbox"],
+    ["tailscaleCLIPath", "Tailscale CLI path", "text", { placeholder: "Auto-detect (optional custom path)" }],
+  ]],
+];
 // Write-only secrets: the API returns only a has* flag, and a blank field keeps the stored value.
-const secretFlags = { webhookAuth: "hasWebhookAuth", ntfyToken: "hasNtfyToken" };
-const clearFlags = { clearWebhookAuth: "hasWebhookAuth", clearNtfyToken: "hasNtfyToken" };
+const secretFlags = {
+  webhookAuth: "hasWebhookAuth",
+  ntfyToken: "hasNtfyToken",
+  asusPassword: "hasAsusPassword",
+  adguardPassword: "hasAdGuardPassword",
+};
+const clearFlags = {
+  clearWebhookAuth: "hasWebhookAuth",
+  clearNtfyToken: "hasNtfyToken",
+  clearAsusPassword: "hasAsusPassword",
+  clearAdGuardPassword: "hasAdGuardPassword",
+};
 const secretPlaceholder = "Configured (leave blank to keep)";
 
 const state = {
@@ -547,12 +579,11 @@ async function loadEvents() {
   }
 }
 
-function field([name, label, type, min], values) {
+function field([name, label, type, { min, placeholder } = {}], values) {
   const control = el(type === "textarea" ? "textarea" : "input");
   control.name = name;
   if (type !== "textarea") control.type = type;
-  if (type === "checkbox") control.checked = Boolean(values[name]);
-  else control.value = values[name] ?? "";
+  if (placeholder) control.placeholder = placeholder;
   if (type === "number") {
     control.min = String(min);
     control.required = true;
@@ -561,19 +592,21 @@ function field([name, label, type, min], values) {
   const labelNode = el("span", "", label);
   const node = type === "checkbox" ? el("label", "check", control, labelNode)
     : el("label", type === "textarea" ? "field wide" : "field", labelNode, control);
-  syncSecretField(node, control, values);
+  populateField(node, control, values);
   return node;
 }
 
-/** Shows the "configured" placeholder on write-only secret inputs and only offers "remove" when a secret is stored. */
-function syncSecretField(node, control, values) {
+function populateField(node, control, values) {
   if (Object.hasOwn(secretFlags, control.name)) {
     control.value = "";
     control.placeholder = values[secretFlags[control.name]] ? secretPlaceholder : "";
-  }
-  if (Object.hasOwn(clearFlags, control.name)) {
+  } else if (Object.hasOwn(clearFlags, control.name)) {
     control.checked = false;
     node.hidden = !values[clearFlags[control.name]];
+  } else if (control.type === "checkbox") {
+    control.checked = Boolean(values[control.name]);
+  } else {
+    control.value = values[control.name] ?? "";
   }
 }
 
@@ -903,23 +936,24 @@ function renderSettings() {
       setFormDisabled(form, false);
     }
   });
-  form.replaceChildren(...settingsSections.map(([label, fields]) =>
+  const renderSection = ([label, fields]) =>
     el("fieldset", "", el("legend", "", label),
-      el("div", "field-grid", ...fields.map((definition) => field(definition, state.config))))),
-  el("div", "actions", save, test), result);
+      el("div", "field-grid", ...fields.map((definition) => field(definition, state.config))));
+  const integrations = el("fieldset", "", el("legend", "", "Integrations"),
+    el("div", "integration-groups", ...integrationSections.map(renderSection)));
+  const fields = [...settingsSections, ...integrationSections].flatMap(([, definitions]) => definitions);
+  form.replaceChildren(...settingsSections.map(renderSection), integrations, el("div", "actions", save, test), result);
   form.onsubmit = async (event) => {
     event.preventDefault();
-    const fields = settingsSections.flatMap(([, definitions]) => definitions);
-    const updates = readFields(form, fields);
+    const updates = { ...state.config, ...readFields(form, fields) };
+    for (const flag of ["hasPassword", ...Object.values(secretFlags)]) delete updates[flag];
     setFormDisabled(form, true);
     message(result, "Saving settings…");
     try {
-      state.config = await api("/config", "PUT", { ...state.config, ...updates });
-      for (const [name, , type] of fields) {
+      state.config = await api("/config", "PUT", updates);
+      for (const [name] of fields) {
         const input = form.elements.namedItem(name);
-        if (type === "checkbox") input.checked = Boolean(state.config[name]);
-        else input.value = state.config[name] ?? "";
-        syncSecretField(input.closest("label"), input, state.config);
+        populateField(input.closest("label"), input, state.config);
       }
       message(result, "Settings saved.");
     } catch (error) {

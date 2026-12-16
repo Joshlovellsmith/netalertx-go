@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -118,6 +119,50 @@ func wakeGap(previous, start, now time.Time, interval time.Duration) bool {
 	return wall-start.Sub(previous) > 5*time.Second || wall > 3*interval
 }
 
+func pluginInterface(name string) bool {
+	return name == "asuswrt" || name == "adguard" || name == "tailscale"
+}
+
+func runPlugins(ctx context.Context, cfg config.Config, scope map[string]bool) ([]model.Observation, map[string]string) {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	type result struct {
+		name string
+		obs  []model.Observation
+		err  error
+	}
+	var asus, adguard, tailscale result
+	var names map[string]string
+	var wg sync.WaitGroup
+	if cfg.AsusEnabled {
+		asus.name = "asuswrt"
+		wg.Go(func() { asus.obs, asus.err = FetchAsusClients(ctx, cfg) })
+	}
+	if cfg.AdGuardEnabled {
+		adguard.name = "adguard"
+		wg.Go(func() { adguard.obs, names, adguard.err = FetchAdGuardClients(ctx, cfg) })
+	}
+	if cfg.TailscaleEnabled {
+		tailscale.name = "tailscale"
+		wg.Go(func() { tailscale.obs, tailscale.err = FetchTailscalePeers(ctx, cfg) })
+	}
+	wg.Wait()
+	var obs []model.Observation
+	// Merge in a fixed order so network timing never decides the device name.
+	for _, r := range []result{adguard, asus, tailscale} {
+		if r.name == "" {
+			continue
+		}
+		if r.err != nil {
+			log.Printf("%s scan: %v", r.name, r.err)
+			continue
+		}
+		scope[r.name] = true
+		obs = append(obs, r.obs...)
+	}
+	return obs, names
+}
+
 func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
 	start := time.Now()
 	summary := ScanSummary{PassiveOnly: true}
@@ -131,12 +176,9 @@ func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
 	}
 	scope := map[string]bool{}
 	for _, i := range ifs {
-		if !i.Skipped {
+		if !i.Skipped && !pluginInterface(i.Name) {
 			scope[i.Name] = true
 		}
-	}
-	if len(scope) == 0 {
-		return summary, fmt.Errorf("no eligible interfaces")
 	}
 
 	var prefixes []netip.Prefix
@@ -166,19 +208,30 @@ func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
 		}
 	}
 
-	neighbors, err := ReadOSNeighbors(ctx)
-	if err != nil && len(arpScanObs) == 0 {
-		return summary, err
+	var neighbors []model.Observation
+	if len(scope) > 0 {
+		neighbors, err = ReadOSNeighbors(ctx)
+		if err != nil && len(arpScanObs) == 0 {
+			clear(scope)
+		}
+	}
+	pluginObs, ipNames := runPlugins(ctx, cfg, scope)
+	if len(scope) == 0 {
+		if err != nil {
+			return summary, err
+		}
+		return summary, fmt.Errorf("no eligible interfaces")
 	}
 	allObs := make([]model.Observation, 0, len(arpScanObs)+len(neighbors)+len(ifs))
 	allObs = append(allObs, neighbors...)
 	allObs = append(allObs, arpScanObs...)
 	allObs = append(allObs, OwnDeviceObservations(ifs, start)...)
+	allObs = append(allObs, pluginObs...)
 
 	seen := map[string]model.Observation{}
 	var ips []string
 	for _, o := range allObs {
-		if !scope[o.Interface] || !inScope(prefixes, o.IP, o.IPv6) {
+		if !scope[o.Interface] || (!pluginInterface(o.Interface) && !inScope(prefixes, o.IP, o.IPv6)) {
 			continue
 		}
 		old := seen[o.MAC]
@@ -226,6 +279,11 @@ func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
 		}()
 	}
 	enrichWG.Wait()
+	if dnsNames == nil {
+		dnsNames = ipNames
+	} else {
+		maps.Copy(dnsNames, ipNames)
+	}
 
 	if err := ctx.Err(); err != nil {
 		return summary, err
@@ -259,6 +317,13 @@ func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
 		e.onBroadcast(model.SSEMessage{Event: "stats", Data: stats})
 	}
 	return summary, nil
+}
+
+func eligibleForMisses(d model.Device, scope map[string]bool, prefixes []netip.Prefix) bool {
+	if d.Interface != "" && !scope[d.Interface] {
+		return false
+	}
+	return pluginInterface(d.Interface) || inScope(prefixes, d.LastIP, d.IPv6)
 }
 
 func inScope(prefixes []netip.Prefix, ips ...string) bool {
@@ -338,7 +403,7 @@ func (e *Engine) reconcile(ctx context.Context, cfg config.Config, now time.Time
 		if _, ok := seen[mac]; ok {
 			continue
 		}
-		if (d.Interface != "" && !scope[d.Interface]) || !inScope(prefixes, d.LastIP, d.IPv6) {
+		if !eligibleForMisses(d, scope, prefixes) {
 			continue
 		}
 		tr := TransitionPresence(d, true, PresenceInput{

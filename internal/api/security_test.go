@@ -321,3 +321,76 @@ func TestToolsConcurrencyCap(t *testing.T) {
 		t.Fatalf("tool call with a free slot: %d, want 400 (malformed)", rec.Code)
 	}
 }
+
+func TestPluginConfigSecretsAndURLs(t *testing.T) {
+	env := newTestEnv(t, nil)
+	if err := env.cfg.Update(func(c *config.Config) {
+		c.AsusPassword, c.AdGuardPassword = "asus-secret", "adguard-secret"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(rec *httptest.ResponseRecorder, wantAsus, wantAdGuard bool) {
+		t.Helper()
+		body := rec.Body.String()
+		for _, secret := range []string{"asus-secret", "adguard-secret", "asus-new", `"asusPassword"`, `"adguardPassword"`} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("config response leaks %q: %s", secret, body)
+			}
+		}
+		got := decode[map[string]any](t, rec)
+		if got["hasAsusPassword"] != wantAsus || got["hasAdGuardPassword"] != wantAdGuard {
+			t.Fatalf("has* flags: %v", got)
+		}
+	}
+	check(env.do(t, "GET", "/api/config", ""), true, true)
+
+	// Blank passwords keep stored values; other plugin fields persist.
+	rec := env.do(t, "PUT", "/api/config", `{"asusEnabled":true,"asusURL":" https://router.lan ","asusUsername":"admin","asusPassword":"","asusInsecureTLS":true,`+
+		`"adguardEnabled":true,"adguardURL":"http://10.0.0.2:3000","adguardUsername":"ag","adguardPassword":"","adguardInsecureTLS":true,`+
+		`"tailscaleEnabled":true,"tailscaleCLIPath":"/usr/bin/tailscale"}`)
+	if rec.Code != 200 {
+		t.Fatalf("PUT: %d %s", rec.Code, rec.Body.String())
+	}
+	check(rec, true, true)
+	c := env.cfg.Get()
+	if c.AsusPassword != "asus-secret" || c.AdGuardPassword != "adguard-secret" {
+		t.Fatalf("blank PUT wiped secrets: %+v", c)
+	}
+	if !c.AsusEnabled || c.AsusURL != "https://router.lan" || c.AsusUsername != "admin" || !c.AsusInsecureTLS ||
+		!c.AdGuardEnabled || c.AdGuardURL != "http://10.0.0.2:3000" || c.AdGuardUsername != "ag" || !c.AdGuardInsecureTLS ||
+		!c.TailscaleEnabled || c.TailscaleCLIPath != "/usr/bin/tailscale" {
+		t.Fatalf("plugin fields not persisted: %+v", c)
+	}
+
+	// A new value overwrites; the clear flag removes and wins over a supplied value.
+	rec = env.do(t, "PUT", "/api/config", `{"asusPassword":"asus-new","adguardPassword":"ignored","clearAdGuardPassword":true}`)
+	if rec.Code != 200 {
+		t.Fatalf("PUT overwrite: %d", rec.Code)
+	}
+	check(rec, true, false)
+	if c := env.cfg.Get(); c.AsusPassword != "asus-new" || c.AdGuardPassword != "" {
+		t.Fatalf("overwrite/clear: %+v", c)
+	}
+	if rec := env.do(t, "PUT", "/api/config", `{"clearAsusPassword":true}`); rec.Code != 200 {
+		t.Fatalf("PUT clear: %d", rec.Code)
+	}
+	if c := env.cfg.Get(); c.AsusPassword != "" {
+		t.Fatalf("clearAsusPassword ignored: %+v", c)
+	}
+
+	before := env.cfg.Get()
+	for _, bad := range []string{
+		`{"asusURL":"ftp://router.lan"}`,
+		`{"asusURL":"javascript:alert(1)"}`,
+		`{"adguardURL":"ftp://10.0.0.2"}`,
+		`{"adguardURL":"javascript:alert(1)"}`,
+		`{"adguardURL":"http://"}`,
+	} {
+		if rec := env.do(t, "PUT", "/api/config", bad); rec.Code != 400 {
+			t.Fatalf("PUT %s: %d, want 400", bad, rec.Code)
+		}
+	}
+	if after := env.cfg.Get(); after.AsusURL != before.AsusURL || after.AdGuardURL != before.AdGuardURL {
+		t.Fatal("rejected PUT changed config")
+	}
+}
