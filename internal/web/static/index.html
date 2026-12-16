@@ -14,6 +14,7 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true">⌁</span><span>NetAlertX<span class="brand-go">-Go</span></span></div>
       <div class="scan-controls">
         <span id="live" class="live" role="status"><span class="dot"></span><span>Connecting</span></span>
+        <button id="wan-button" class="wan-pill" type="button" title="Check WAN status"><span class="dot" aria-hidden="true"></span><span id="wan-label">WAN —</span><span id="wan-status" class="sr-only"></span></button>
         <span id="scan-meta" class="scan-meta">Loading scan status…</span>
         <button id="scan-button" class="primary" type="button"><span id="scan-spinner" class="spinner" hidden></span><span id="scan-label">Scan Now</span></button>
         <button id="logout-button" type="button" hidden>Sign out</button>
@@ -40,11 +41,26 @@
         <div><h2 id="devices-title">Devices</h2><p id="device-count" class="muted" aria-live="polite"></p></div>
         <label class="search"><span class="sr-only">Search devices</span><input id="device-search" type="search" placeholder="Search name, MAC, IP, vendor or owner"></label>
       </div>
+      <div class="toolbar action-bar" aria-label="Device actions">
+        <button id="add-device" class="primary" type="button">+ Add Device</button>
+        <a class="button-link" href="/api/devices/export.csv" download>Export CSV</a>
+        <button id="import-devices" type="button">Import CSV</button>
+        <input id="device-csv" type="file" accept=".csv" hidden>
+      </div>
       <div id="device-filters" class="filters" aria-label="Device filters"></div>
+      <div id="device-bulk" class="toolbar action-bar bulk-bar" role="group" aria-label="Bulk device actions" hidden>
+        <span id="selection-count" class="muted" role="status"></span>
+        <button type="button" data-bulk="isNew">Acknowledge New</button>
+        <button type="button" data-bulk="isFavorite">Favorite</button>
+        <button type="button" data-bulk="isArchived">Archive</button>
+        <button type="button" data-bulk="alertDown">Alert Down</button>
+        <button id="clear-selection" type="button">Clear Selection</button>
+      </div>
       <div class="table-scroll">
         <table>
           <caption class="sr-only">Network devices</caption>
           <thead><tr>
+            <th scope="col" class="selection-cell"><input id="select-devices" type="checkbox" aria-label="Select all displayed devices" disabled></th>
             <th scope="col" data-sort="status">Status</th><th scope="col" data-sort="name">Name</th>
             <th scope="col" data-sort="lastIP">IP address</th><th scope="col" data-sort="mac">MAC address</th>
             <th scope="col" data-sort="vendor">Vendor</th><th scope="col" data-sort="interface">Interface</th>
@@ -75,6 +91,11 @@
 
     <section id="system" class="panel" aria-labelledby="system-title" hidden>
       <div class="panel-heading"><h2 id="system-title">System</h2></div>
+      <section class="toolbar action-bar" aria-labelledby="maintenance-title">
+        <h3 id="maintenance-title">Maintenance</h3>
+        <a class="button-link" href="/api/backup/db" download>Download DB Backup</a>
+        <button id="refresh-oui" type="button">Refresh OUI Table</button>
+      </section>
       <div id="system-content"></div>
     </section>
 
@@ -91,6 +112,17 @@
       <button id="drawer-close" class="icon-button" aria-label="Close device details" type="button" autofocus>×</button>
     </div>
     <div id="drawer-content" class="drawer-content"></div>
+  </dialog>
+  <dialog id="add-device-dialog" class="modal" aria-labelledby="add-device-title">
+    <div class="drawer-heading">
+      <h2 id="add-device-title">Add device</h2>
+      <button id="add-device-close" class="icon-button" aria-label="Close add device" type="button">×</button>
+    </div>
+    <form id="add-device-form" class="modal-form" method="dialog">
+      <div id="add-device-fields" class="field-grid"></div>
+      <p id="add-device-message" class="message" role="status" hidden></p>
+      <button class="primary" type="submit">Add device</button>
+    </form>
   </dialog>
   <dialog id="login-dialog" class="login" aria-labelledby="login-title">
     <form id="login-form" class="login-form" method="dialog">

@@ -39,6 +39,12 @@ const deviceFields = [
   ["staticIP", "Static IP", "checkbox"],
   ["isArchived", "Archived", "checkbox"],
 ];
+const newDeviceFields = [
+  ["mac", "MAC address", "text"],
+  deviceFields[0],
+  ["lastIP", "IP address", "text"],
+  ...deviceFields.slice(1, 4),
+];
 const settingsSections = [
   ["Scanning", [
     ["scanIntervalSec", "Scan interval (seconds)", "number", 10],
@@ -78,6 +84,7 @@ const state = {
   filter: "all",
   stats: {},
   devices: [],
+  selectedMACs: new Set(),
   sort: { field: "name", descending: false },
   events: [],
   liveEvents: [],
@@ -90,8 +97,11 @@ let statsRequest = 0;
 let devicesRequest = 0;
 let eventsRequest = 0;
 let historyRequest = 0;
+let systemRequest = 0;
+let wanRequest = 0;
 let searchTimer;
 let scanPosting = false;
+let bulkPosting = false;
 let liveStream = null;
 let liveRetry;
 const deviceUpdates = new Set();
@@ -293,6 +303,28 @@ function sortValue(device, field) {
   return device[field] || "";
 }
 
+function renderSelection() {
+  const count = state.selectedMACs.size;
+  const selectAll = $("#select-devices");
+  selectAll.checked = count > 0 && count === state.devices.length;
+  selectAll.indeterminate = count > 0 && !selectAll.checked;
+  selectAll.disabled = bulkPosting || !state.devices.length;
+  const bar = $("#device-bulk");
+  const restoreFocus = !count && bar.contains(document.activeElement);
+  bar.hidden = count === 0;
+  $("#selection-count").textContent = count ? `${numberFormat.format(count)} selected` : "";
+  for (const control of bar.querySelectorAll("button")) control.disabled = bulkPosting;
+  if (restoreFocus) selectAll.focus();
+}
+
+function syncSelection() {
+  for (const checkbox of all(".device-select")) {
+    checkbox.checked = state.selectedMACs.has(checkbox.value);
+    checkbox.disabled = bulkPosting;
+  }
+  renderSelection();
+}
+
 function renderDevices() {
   const { field, descending } = state.sort;
   const devices = [...state.devices].sort((first, second) => {
@@ -304,19 +336,31 @@ function renderDevices() {
   const rows = $("#device-rows");
   const focused = rows.contains(document.activeElement) ? document.activeElement : null;
   const focusedRow = focused?.closest("tr")?.dataset.mac;
-  const focusedClass = focused?.classList.contains("star") ? ".star" : ".device-name";
+  const focusedControl = [".device-select", ".star", ".device-name"].find((selector) => focused?.matches(selector));
   rows.replaceChildren(...devices.map(deviceRow));
-  if (focusedRow) {
+  if (focusedRow && focusedControl) {
     const replacement = Array.from(rows.children).find((row) => row.dataset.mac === focusedRow);
-    replacement?.querySelector(focusedClass)?.focus({ preventScroll: true });
+    replacement?.querySelector(focusedControl)?.focus({ preventScroll: true });
   }
   $("#device-count").textContent = `${numberFormat.format(devices.length)} ${devices.length === 1 ? "device" : "devices"}`;
   message($("#device-message"), devices.length ? "" : "No devices match these filters.");
+  renderSelection();
 }
 
 function deviceRow(device) {
   const row = el("tr", "device-row");
   row.dataset.mac = device.mac;
+  const checkbox = el("input", "device-select");
+  checkbox.type = "checkbox";
+  checkbox.value = device.mac;
+  checkbox.checked = state.selectedMACs.has(device.mac);
+  checkbox.disabled = bulkPosting;
+  checkbox.setAttribute("aria-label", `Select ${deviceName(device)}`);
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) state.selectedMACs.add(device.mac);
+    else state.selectedMACs.delete(device.mac);
+    renderSelection();
+  });
   const name = button(deviceName(device), "device-name", () => openDrawer(device));
   const badges = el("span", "badges");
   if (device.isNew) badges.append(el("span", "badge warning", "New"));
@@ -327,6 +371,7 @@ function deviceRow(device) {
   star.setAttribute("aria-pressed", String(Boolean(device.isFavorite)));
   star.disabled = deviceUpdates.has(device.mac);
   row.append(
+    el("td", "selection-cell", checkbox),
     el("td", "nowrap", statusOf(device)),
     el("td", "name-cell", name, badges),
     el("td", "mono nowrap", device.lastIP || dash),
@@ -337,7 +382,7 @@ function deviceRow(device) {
     el("td", "", star),
   );
   row.addEventListener("click", (event) => {
-    if (!event.target.closest("button")) openDrawer(device);
+    if (!event.target.closest("button, .selection-cell")) openDrawer(device);
   });
   return row;
 }
@@ -353,9 +398,79 @@ async function loadDevices() {
     const devices = await api(query("/devices", params));
     if (request !== devicesRequest) return;
     state.devices = list(devices);
+    if (state.selectedMACs.size) {
+      const visibleMACs = new Set(state.devices.map((device) => device.mac));
+      for (const mac of state.selectedMACs) {
+        if (!visibleMACs.has(mac)) state.selectedMACs.delete(mac);
+      }
+    }
     renderDevices();
   } catch (error) {
     if (request === devicesRequest) message($("#device-message"), `Could not load devices. ${error.message}`, true);
+  }
+}
+
+async function updateSelectedDevices(event) {
+  const control = event.currentTarget;
+  const key = control.dataset.bulk;
+  const macs = [...state.selectedMACs];
+  if (bulkPosting || !macs.length) return;
+  bulkPosting = true;
+  syncSelection();
+  try {
+    const result = await api("/devices/bulk", "POST", { macs, update: { [key]: key !== "isNew" } });
+    state.selectedMACs.clear();
+    toast(control.textContent, `${numberFormat.format(result.updated)} updated`, "online");
+    await Promise.all([loadDevices(), loadStats()]);
+  } catch (error) {
+    toast("Could not update selected devices", error.message, "down");
+  } finally {
+    bulkPosting = false;
+    syncSelection();
+  }
+}
+
+async function addDevice(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const dialog = $("#add-device-dialog");
+  const result = $("#add-device-message");
+  const fields = readFields(form, newDeviceFields);
+  fields.mac = fields.mac.trim();
+  fields.lastIP = fields.lastIP.trim();
+  const payload = Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== ""));
+  setFormDisabled(form, true);
+  $("#add-device-close").disabled = true;
+  message(result, "Adding device…");
+  try {
+    const device = await api("/devices", "POST", payload);
+    dialog.close();
+    toast("Device added", device ? deviceName(device) : payload.mac, "online");
+    await Promise.all([loadDevices(), loadStats()]);
+  } catch (error) {
+    message(result, error.message, true);
+  } finally {
+    setFormDisabled(form, false);
+    $("#add-device-close").disabled = false;
+    if (dialog.open) form.elements.mac.focus();
+  }
+}
+
+async function importDevices(event) {
+  const input = event.currentTarget;
+  const file = input.files[0];
+  input.value = "";
+  if (!file) return;
+  const control = $("#import-devices");
+  control.disabled = true;
+  try {
+    const result = await api("/devices/import.csv", "POST", { csv: await file.text() });
+    toast("CSV import finished", `${numberFormat.format(result.imported)} imported · ${numberFormat.format(result.skipped)} skipped`);
+    await Promise.all([loadDevices(), loadStats()]);
+  } catch (error) {
+    toast("Could not import CSV", error.message, "down");
+  } finally {
+    control.disabled = false;
   }
 }
 
@@ -473,7 +588,8 @@ function readFields(form, fields) {
 
 function renderDrawerTitle(device) {
   $("#drawer-title").textContent = deviceName(device);
-  $("#drawer-meta").replaceChildren(statusOf(device), ` · ${device.mac}`, device.lastIP ? ` · ${device.lastIP}` : "");
+  $("#drawer-meta").replaceChildren(statusOf(device), ` · ${device.mac}`, device.lastIP ? ` · ${device.lastIP}` : "",
+    ` · IPv6 ${device.ipv6 || dash}`);
 }
 
 function setFormDisabled(form, disabled) {
@@ -545,6 +661,10 @@ function renderTools(device) {
         el("ul", "port-list", ...open.map(({ port, service }) =>
           el("li", "badge accent mono", service ? `${port} / ${service}` : String(port)))));
     }],
+    ["DNS Lookup", "dns", { host: device.lastIP || device.name }, (value) => [
+      `Names: ${list(value.names).join(", ") || dash}`,
+      `Addresses: ${list(value.addresses).join(", ") || dash}`,
+    ].join("\n")],
   ];
   const controls = tools.map(([label, tool, payload, summarize]) => {
     const control = button(label, "", async () => {
@@ -714,10 +834,12 @@ function interfaceRow(network) {
 }
 
 async function loadSystem() {
+  const request = ++systemRequest;
   const container = $("#system-content");
   listMessage(container, "Loading system information…");
   try {
     const info = await api("/system");
+    if (request !== systemRequest) return;
     const metrics = [
       ["Host", info.hostname],
       ["OS / architecture", [info.os, info.arch].filter(Boolean).join(" / ")],
@@ -746,7 +868,21 @@ async function loadSystem() {
     }
     container.replaceChildren(cards, el("h3", "system-subtitle", "Local network interfaces"), table);
   } catch (error) {
-    listMessage(container, `Could not load system information. ${error.message}`, true);
+    if (request === systemRequest) listMessage(container, `Could not load system information. ${error.message}`, true);
+  }
+}
+
+async function refreshOUI(event) {
+  const control = event.currentTarget;
+  control.disabled = true;
+  try {
+    const result = await api("/oui/refresh", "POST");
+    toast("OUI table refreshed", `${numberFormat.format(result.entries)} entries`, "online");
+    await loadSystem();
+  } catch (error) {
+    toast("Could not refresh the OUI table", error.message, "down");
+  } finally {
+    control.disabled = false;
   }
 }
 
@@ -813,6 +949,29 @@ function refreshAfterScan() {
   if (state.view === "events") loadEvents();
 }
 
+function renderWAN(info) {
+  const control = $("#wan-button");
+  const checked = Boolean(date(info?.lastChecked));
+  const status = !checked ? "unknown" : info.online ? "online" : "offline";
+  control.dataset.status = status;
+  $("#wan-label").textContent = `WAN ${info?.ip || dash}`;
+  $("#wan-status").textContent = ` · ${checked ? status : "Awaiting first check"}. Check now.`;
+}
+
+async function loadWAN(check = false) {
+  const request = ++wanRequest;
+  const control = $("#wan-button");
+  if (check) control.disabled = true;
+  try {
+    const info = check ? await api("/wan/check", "POST") : await api("/wan");
+    if (request === wanRequest) renderWAN(info);
+  } catch (error) {
+    if (check) toast("Could not check WAN status", error.message, "down");
+  } finally {
+    if (check) control.disabled = false;
+  }
+}
+
 async function startScan() {
   if (scanPosting || state.stats.scanRunning) return;
   scanPosting = true;
@@ -872,6 +1031,7 @@ function connectLive() {
     live.lastElementChild.textContent = connected ? "Live" : "Reconnecting";
   };
   stream.addEventListener("open", () => {
+    if (live.dataset.connected === "false" && !$("#wan-button").disabled) loadWAN();
     setConnection(true);
     loadStats();
     refreshAfterScan();
@@ -894,6 +1054,10 @@ function connectLive() {
       if (completed || advanced) refreshAfterScan();
     },
     event: onLiveEvent,
+    wan: (info) => {
+      wanRequest += 1;
+      renderWAN(info);
+    },
     scan_start: () => {
       statsRequest += 1;
       state.stats.scanRunning = true;
@@ -963,6 +1127,7 @@ async function logout() {
 /** Loads the dashboard data for the current view and connects the live stream. */
 function start() {
   loadStats();
+  loadWAN();
   selectView(state.view);
   connectLive();
 }
@@ -974,6 +1139,38 @@ function initialize() {
   // The login modal cannot be dismissed with Escape while the API is locked.
   loginDialog.addEventListener("cancel", (event) => event.preventDefault());
   $("#logout-button").addEventListener("click", logout);
+  $("#wan-button").addEventListener("click", () => loadWAN(true));
+  $("#refresh-oui").addEventListener("click", refreshOUI);
+  const addDialog = $("#add-device-dialog");
+  const addForm = $("#add-device-form");
+  $("#add-device-fields").append(...newDeviceFields.map((definition) => field(definition, {})));
+  const mac = addForm.elements.mac;
+  mac.required = true;
+  mac.placeholder = "aa:bb:cc:dd:ee:ff";
+  mac.spellcheck = false;
+  $("#add-device").addEventListener("click", () => {
+    addForm.reset();
+    message($("#add-device-message"), "");
+    addDialog.showModal();
+    mac.focus();
+  });
+  $("#add-device-close").addEventListener("click", () => addDialog.close());
+  addDialog.addEventListener("cancel", (event) => {
+    if (mac.disabled) event.preventDefault();
+  });
+  addForm.addEventListener("submit", addDevice);
+  const csvInput = $("#device-csv");
+  $("#import-devices").addEventListener("click", () => csvInput.click());
+  csvInput.addEventListener("change", importDevices);
+  $("#select-devices").addEventListener("change", (event) => {
+    state.selectedMACs = new Set(event.currentTarget.checked ? state.devices.map((device) => device.mac) : []);
+    syncSelection();
+  });
+  $("#clear-selection").addEventListener("click", () => {
+    state.selectedMACs.clear();
+    syncSelection();
+  });
+  for (const control of all("#device-bulk [data-bulk]")) control.addEventListener("click", updateSelectedDevices);
   for (const [label, , filter, tone] of kpis) {
     const card = button("", "kpi", () => selectFilter(filter));
     card.dataset.filter = filter;

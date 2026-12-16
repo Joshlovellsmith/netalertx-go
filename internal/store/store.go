@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,8 +24,10 @@ const defaultListLimit = 100
 const maxListLimit = 10000
 
 // Store wraps a SQLite database handle with typed accessors.
+// db is the single-connection writer; rdb is a read-only pool (equal to db for :memory:).
 type Store struct {
 	db   *sql.DB
+	rdb  *sql.DB
 	path string
 }
 
@@ -82,6 +85,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_events_mac ON events(mac, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_events_ts_id ON events(timestamp DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS sessions (
 	id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,6 +97,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_mac ON sessions(mac, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_mac_start_id ON sessions(mac, started_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_open ON sessions(mac) WHERE ended_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS online_history (
@@ -106,6 +111,34 @@ CREATE TABLE IF NOT EXISTS online_history (
 `
 
 const pragmas = "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=temp_store(MEMORY)"
+
+// readPragmas configures read-only pool connections (SQLite URI mode=ro plus driver pragmas).
+const readPragmas = "?mode=ro&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)"
+
+// maxReadConns bounds the read-only connection pool.
+const maxReadConns = 8
+
+// openReadPool opens a read-only connection pool on the existing database file at dbPath.
+func openReadPool(ctx context.Context, dbPath string) (*sql.DB, error) {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	// A "file:" URI is required for SQLite to honor mode=ro; url.URL escapes the path.
+	dsn := (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}).String() + readPragmas
+	rdb, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	rdb.SetMaxOpenConns(maxReadConns)
+	rdb.SetMaxIdleConns(maxReadConns)
+	rdb.SetConnMaxLifetime(0)
+	if err := rdb.PingContext(ctx); err != nil {
+		_ = rdb.Close()
+		return nil, err
+	}
+	return rdb, nil
+}
 
 // Open opens (creating if needed) the SQLite database at dbPath and migrates its schema.
 func Open(dbPath string) (*Store, error) {
@@ -141,12 +174,23 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
-	return &Store{db: db, path: dbPath}, nil
+	rdb := db
+	if dbPath != ":memory:" {
+		if rdb, err = openReadPool(ctx, dbPath); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("store: open read pool: %w", err)
+		}
+	}
+	return &Store{db: db, rdb: rdb, path: dbPath}, nil
 }
 
-// Close releases the database handle.
+// Close releases the writer handle and, when separate, the read-only pool.
 func (s *Store) Close() error {
-	return s.db.Close()
+	var rerr error
+	if s.rdb != nil && s.rdb != s.db {
+		rerr = s.rdb.Close()
+	}
+	return errors.Join(rerr, s.db.Close())
 }
 
 // DBSizeBytes returns the on-disk size of the database plus its WAL and shared-memory files.
@@ -230,12 +274,13 @@ func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter) ([]model.D
 		args = append(args, st)
 	}
 	if q := strings.TrimSpace(filter.Query); q != "" {
-		like := "%" + escapeLike(strings.ToLower(q)) + "%"
+		// SQLite LIKE is case-insensitive for ASCII, so no lower() (which defeats speed) is needed.
+		like := "%" + escapeLike(q) + "%"
 		cols := []string{"mac", "name", "custom_name", "owner", "type", "vendor", "last_ip", "ipv6",
 			"hostname_dns", "hostname_mdns", "hostname_nbns", "comments"}
 		parts := make([]string, len(cols))
 		for i, c := range cols {
-			parts[i] = "lower(" + c + `) LIKE ? ESCAPE '\'`
+			parts[i] = c + ` LIKE ? ESCAPE '\'`
 			args = append(args, like)
 		}
 		where = append(where, "("+strings.Join(parts, " OR ")+")")
@@ -260,7 +305,7 @@ func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter) ([]model.D
 	}
 	q += " ORDER BY last_seen DESC, mac ASC"
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +323,7 @@ func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter) ([]model.D
 
 // GetDevice returns the device with mac, or sql.ErrNoRows if it does not exist.
 func (s *Store) GetDevice(ctx context.Context, mac string) (*model.Device, error) {
-	row := s.db.QueryRowContext(ctx, "SELECT "+deviceColumns+" FROM devices WHERE mac = ?", mac)
+	row := s.rdb.QueryRowContext(ctx, "SELECT "+deviceColumns+" FROM devices WHERE mac = ?", mac)
 	d, err := scanDevice(row)
 	if err != nil {
 		return nil, err
@@ -392,8 +437,37 @@ func (s *Store) ApplyPresenceTransition(ctx context.Context, mac string, d model
 // UpdateDevice applies the non-nil fields of upd to mac and returns the updated device.
 // It returns sql.ErrNoRows if the device does not exist.
 func (s *Store) UpdateDevice(ctx context.Context, mac string, upd model.DeviceUpdate) (*model.Device, error) {
-	var sets []string
-	var args []any
+	sets, args, archive := deviceUpdateSets(upd)
+	if len(sets) > 0 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		args = append(args, mac)
+		//nolint:gosec // G202: static column assignments with bound ? parameters.
+		res, err := tx.ExecContext(ctx, "UPDATE devices SET "+strings.Join(sets, ", ")+" WHERE mac = ?", args...)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := res.RowsAffected(); err == nil && n == 0 {
+			return nil, sql.ErrNoRows
+		}
+		if archive {
+			if err := closeOpenSession(ctx, tx, mac, time.Now()); err != nil {
+				return nil, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	return s.GetDevice(ctx, mac)
+}
+
+// deviceUpdateSets builds the SET clauses and bound args for upd's non-nil fields.
+// archive reports whether upd archives the device, which also resets its presence state.
+func deviceUpdateSets(upd model.DeviceUpdate) (sets []string, args []any, archive bool) {
 	addStr := func(col string, v *string) {
 		if v != nil {
 			sets = append(sets, col+" = ?")
@@ -416,36 +490,11 @@ func (s *Store) UpdateDevice(ctx context.Context, mac string, upd model.DeviceUp
 	addBool("alert_events", upd.AlertEvents)
 	addBool("alert_down", upd.AlertDown)
 	addBool("static_ip", upd.StaticIP)
-
-	if len(sets) > 0 {
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = tx.Rollback() }()
-		archive := upd.IsArchived != nil && *upd.IsArchived
-		if archive {
-			sets = append(sets, "status = 'offline'", "missed_scans = 0")
-		}
-		args = append(args, mac)
-		//nolint:gosec // G202: static column assignments with bound ? parameters.
-		res, err := tx.ExecContext(ctx, "UPDATE devices SET "+strings.Join(sets, ", ")+" WHERE mac = ?", args...)
-		if err != nil {
-			return nil, err
-		}
-		if n, err := res.RowsAffected(); err == nil && n == 0 {
-			return nil, sql.ErrNoRows
-		}
-		if archive {
-			if err := closeOpenSession(ctx, tx, mac, time.Now()); err != nil {
-				return nil, err
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
+	archive = upd.IsArchived != nil && *upd.IsArchived
+	if archive {
+		sets = append(sets, "status = 'offline'", "missed_scans = 0")
 	}
-	return s.GetDevice(ctx, mac)
+	return sets, args, archive
 }
 
 // DeleteDevice removes the device and its events and sessions; sql.ErrNoRows if it does not exist.
@@ -473,7 +522,7 @@ func (s *Store) DeleteDevice(ctx context.Context, mac string) error {
 
 // ListAllDevicesMap returns every device keyed by MAC, for scan reconciliation.
 func (s *Store) ListAllDevicesMap(ctx context.Context) (map[string]model.Device, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+deviceColumns+" FROM devices")
+	rows, err := s.rdb.QueryContext(ctx, "SELECT "+deviceColumns+" FROM devices")
 	if err != nil {
 		return nil, err
 	}
@@ -527,7 +576,7 @@ func (s *Store) ListEvents(ctx context.Context, mac string, eventType string, li
 	q += " ORDER BY timestamp DESC, id DESC LIMIT ?"
 	args = append(args, clampLimit(limit))
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -589,7 +638,7 @@ func (s *Store) ListSessions(ctx context.Context, mac string, limit int) ([]mode
 	q += " ORDER BY started_at DESC, id DESC LIMIT ?"
 	args = append(args, clampLimit(limit))
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -629,7 +678,7 @@ func (s *Store) RecordOnlineHistory(ctx context.Context, pt model.OnlineHistoryP
 // ListOnlineHistory returns snapshots at or after since in ascending time order.
 // When more than limit points match, the most recent limit points are returned.
 func (s *Store) ListOnlineHistory(ctx context.Context, since time.Time, limit int) ([]model.OnlineHistoryPoint, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT timestamp, online, offline, down, archived, total FROM (
+	rows, err := s.rdb.QueryContext(ctx, `SELECT timestamp, online, offline, down, archived, total FROM (
 		SELECT * FROM online_history WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT ?
 	) ORDER BY timestamp ASC`, toMillis(since), clampLimit(limit))
 	if err != nil {
@@ -653,7 +702,7 @@ func (s *Store) ListOnlineHistory(ctx context.Context, since time.Time, limit in
 // Scan runtime fields (ScanRunning, LastScanMS) are left for the scanner to fill in.
 func (s *Store) GetDashboardStats(ctx context.Context) (model.DashboardStats, error) {
 	var st model.DashboardStats
-	err := s.db.QueryRowContext(ctx, `SELECT
+	err := s.rdb.QueryRowContext(ctx, `SELECT
 		coalesce(sum(is_archived = 0), 0),
 		coalesce(sum(is_archived = 0 AND status = 'online'), 0),
 		coalesce(sum(is_archived = 0 AND status = 'offline'), 0),
@@ -668,7 +717,7 @@ func (s *Store) GetDashboardStats(ctx context.Context) (model.DashboardStats, er
 		return st, err
 	}
 	var last int64
-	if err := s.db.QueryRowContext(ctx,
+	if err := s.rdb.QueryRowContext(ctx,
 		"SELECT coalesce(max(timestamp), 0), count(*) FROM online_history").Scan(&last, &st.ScanCount); err != nil {
 		return st, err
 	}

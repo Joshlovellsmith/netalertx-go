@@ -1,22 +1,20 @@
 # NetAlertX-Go Status
 
 ## Current State
-**Deployment-ready (v1.0-rc1)** — all P0 and P1 findings from dual adversarial reviews (security/API/UI + macOS arm64 networking/state-machine/launchd) fixed and verified:
+**Deployment-ready (v1.0)** — hardened, benchmarked, and equipped with native agent CLI + Streamable HTTP MCP server:
 - **Zero-CGO single static binary** targeting `darwin/arm64` (Apple Silicon), `darwin/amd64`, and `linux/amd64`.
-- **Security & Auth**:
-  - Defaults to loopback (`127.0.0.1:20211`); setting `password` in `config.json` enables constant-time login (`POST /api/login`), HMAC-signed `HttpOnly; SameSite=Strict` session cookies (rate-limited at 10 failures / 5m), and a modal sign-in UI.
-  - CSRF defense (`Origin` / `Sec-Fetch-Site` + `application/json` enforcement on writes), CSP + `X-Frame-Options: DENY` + `nosniff`, write-only secrets (`hasPassword`, `hasWebhookAuth`, `hasNtfyToken` + explicit clear flags).
-  - SSRF/redirect hardening on notifications (no redirects, status-only errors, max 4 concurrent sends, respects `AlertEvents` & `!IsArchived`).
-  - System-only `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`) + `Umask 0077` in `LaunchDaemon`, absolute Darwin binary paths (`/sbin/ping`, `/usr/sbin/arp`, `/usr/sbin/ndp`, `/usr/bin/osascript`), root-owned `arp-scan` verification, `0600` config & SQLite permissions.
-- **Presence State Machine & SQLite Atomicity**:
-  - Pure explicit `TransitionPresence` state machine (`internal/scanner/presence.go`) with 15 transition tests + session-balance invariant.
-  - Atomic `ApplyPresenceTransition` SQLite transaction preserving user-owned columns (`custom_name`, `owner`, `comments`, `is_favorite`, `is_archived`, `alert_*`) and never resurrecting deleted/archived devices; archiving atomically closes open sessions.
-  - Fixed `/16`→`/24` unmasked host CIDR clamping, per-interface bounded `arp-scan` fallback, active-over-stale observation merge, `wakeGap` slow-scan detection, directed-broadcast Wake-on-LAN, and clean shutdown ordering (`engineWG.Wait()` before `notifier.Wait()` and `st.Close()`).
-- **Automated Verification & CI**:
-  - `make verify` (`gofmt`, `go vet`, `GOOS=darwin GOARCH=arm64 go vet`, `golangci-lint` v2 [0 issues], `go test -race ./...`, `node --check`, `deadcode` [0 unreachable], cross-builds, headless Chromium `ui-smoke`).
-  - `make fuzz` (3 Go fuzzers: mDNS, NBNS, Darwin/Linux neighbor parsers).
-  - `.github/workflows/ci.yml` runs on both `ubuntu-latest` and native `macos-15` (arm64).
+- **Performance & Scale**:
+  - 8-connection read-only SQLite pool (`mode=ro` via `file:` URI) alongside the single WAL writer, plain ASCII `LIKE` search, composite `(timestamp DESC, id DESC)` and `(mac, started_at DESC, id DESC)` indexes, and single-marshal SSE frame broadcasting.
+  - ~23.8 MB idle RSS, 17–32 ms cold start, 0 errors / 0 `SQLITE_BUSY` / 0 goroutine leaks under 50-SSE + 500-HTTP stress at 1k–5k devices.
+- **High-ROI Features**:
+  - **Discovery & Presence**: Unprivileged active LAN sweep + Darwin/Linux neighbor cache + optional root-verified `arp-scan`, DNS/mDNS/NBNS enrichment, embedded 38k-entry IEEE OUI table + online refresh (`POST /api/oui/refresh`), LAA Private Wi-Fi flagging, explicit `TransitionPresence` state machine with host sleep/wake guard, atomic `ApplyPresenceTransition` SQLite tx.
+  - **Public WAN Monitor**: Tracks public IPv4 & internet connectivity (`GET /api/wan`, `POST /api/wan/check`, header WAN pill, alerts on WAN IP change/outage).
+  - **Inventory & Maintenance**: Manual device add (`POST /api/devices`), bulk triage (`POST /api/devices/bulk`), RFC 4180 CSV export & NetAlertX-compatible CSV import, hot `VACUUM INTO` SQLite backup (`GET /api/backup/db`), IPv6 + DNS Lookup in the device drawer.
+  - **Agent Management (CLI + MCP)**:
+    - Built-in CLI subcommands (`netalertx status|devices|device|events|scan|wan|wol|ping|portscan|dns|backup|oui-refresh`, all supporting `--json` and auto token discovery).
+    - Built-in Streamable HTTP MCP JSON-RPC 2.0 endpoint at `POST /mcp` exposing 13 tools (`list_devices`, `get_device`, `add_device`, `update_device`, `bulk_update_devices`, `list_events`, `get_stats`, `get_wan_status`, `trigger_scan`, `wake_on_lan`, `ping_host`, `port_scan`, `dns_lookup`).
+- **Verification & CI**: `make verify` (`gofmt`, `go vet`, `GOOS=darwin GOARCH=arm64 go vet`, `golangci-lint` v2 [0 issues], `go test -race ./...`, `deadcode` [0 unreachable], `node --check`, cross-builds, headless Chromium `ui-smoke`) + `make fuzz` + dual Ubuntu & `macos-15` (arm64) CI.
 
 ## Next Steps
 - Deploy clean `bin/netalertx-darwin-arm64` to Mac mini (`joshuas-mac-mini-5`) via `./packaging/macos/install-macos.sh`.
-- Optionally add router/controller scanners (UniFi, Tailscale, Pi-hole API, OpenWrt) as native Go modules.
+- Optionally add an AsusWRT / UniFi / Tailscale router/controller plugin if desired.

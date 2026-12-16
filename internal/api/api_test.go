@@ -1037,3 +1037,69 @@ func TestConcurrentStressRace(t *testing.T) {
 		t.Fatalf("devices = %d after stress", n)
 	}
 }
+
+func TestDeviceCSVBackup(t *testing.T) {
+	e := newTestEnv(t, nil)
+	const path = "/api/devices/import.csv"
+	const data = "devMAC,devName,devOwner,devType,devLastIP,devFavorite,devArchived,devAlertDown,devComments\r\nAA-BB-CC-DD-EE-FF,Desk,Alex,PC,192.0.2.3,1,0,true,\"a,b\"\r\ninvalid,x,,,,,,,\r\n"
+	rec := e.do(t, "POST", path, data, "Content-Type", "text/csv; charset=utf-8")
+	if counts := decode[map[string]int](t, rec); counts["imported"] != 1 || counts["skipped"] != 1 {
+		t.Fatal(rec.Body.String())
+	}
+	rec = e.do(t, "POST", "/api/devices", `{"mac":"aa:bb:cc:dd:ee:ff","customName":"My desk","alertEvents":true}`)
+	d := decode[model.Device](t, rec)
+	if rec.Code != 201 || d.Name != "Desk" || d.Owner != "Alex" || !d.IsFavorite || !d.AlertDown || !d.AlertEvents || d.Comments != "a,b" || d.Type != "PC" || d.LastIP != "192.0.2.3" {
+		t.Fatal(d)
+	}
+	rec = e.do(t, "GET", "/api/devices/export.csv", "")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "\r\n") || !strings.Contains(rec.Body.String(), `"a,b"`) {
+		t.Fatal(rec.Body.String())
+	}
+	body, _ := json.Marshal(map[string]string{"csv": rec.Body.String()})
+	other := newTestEnv(t, nil)
+	rec = other.do(t, "POST", path, string(body))
+	if counts := decode[map[string]int](t, rec); counts["imported"] != 1 {
+		t.Fatal(rec.Body.String())
+	}
+	copyDev, err := other.st.GetDevice(t.Context(), d.MAC)
+	if err != nil || copyDev.CustomName != "My desk" || copyDev.Comments != d.Comments || !copyDev.FirstSeen.Equal(d.FirstSeen) {
+		t.Fatal(copyDev, err)
+	}
+	rec = e.do(t, "GET", "/api/backup/db", "")
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/x-sqlite3" || !bytes.HasPrefix(rec.Body.Bytes(), []byte("SQLite format 3\x00")) {
+		t.Fatal(rec.Code, rec.Header())
+	}
+}
+
+func TestWANRoutes(t *testing.T) {
+	e := newTestEnv(t, nil)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "192.0.2.3") }))
+	defer ts.Close()
+	m := scanner.NewWANMonitor(nil, nil)
+	m.SetEndpoints([]string{ts.URL})
+	e.srv.SetWANMonitor(m)
+	status := decode[scanner.WANStatus](t, e.do(t, "POST", "/api/wan/check", ""))
+	if !status.Online || status.IP != "192.0.2.3" {
+		t.Fatal(status)
+	}
+	if cached := decode[scanner.WANStatus](t, e.do(t, "GET", "/api/wan", "")); cached != status {
+		t.Fatal(cached)
+	}
+}
+
+type countedPayload struct{ calls int }
+
+func (p *countedPayload) MarshalJSON() ([]byte, error) { p.calls++; return []byte("42"), nil }
+
+func TestSSEMarshalsOnce(t *testing.T) {
+	b := NewSSEBroker()
+	defer b.Close()
+	a, c := make(chan []byte, 1), make(chan []byte, 1)
+	b.clients[a] = struct{}{}
+	b.clients[c] = struct{}{}
+	p := new(countedPayload)
+	b.Broadcast(model.SSEMessage{Data: p})
+	if p.calls != 1 || len(a) != 1 || len(c) != 1 || string(<-a) != "event: message\ndata: 42\n\n" || string(<-c) != "event: message\ndata: 42\n\n" {
+		t.Fatal("expected a single marshal and two frames")
+	}
+}

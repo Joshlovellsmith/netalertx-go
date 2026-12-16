@@ -22,7 +22,7 @@ var (
 // SSEBroker fans out live events to connected browser clients over /api/sse.
 type SSEBroker struct {
 	mu        sync.RWMutex
-	clients   map[chan model.SSEMessage]struct{}
+	clients   map[chan []byte]struct{}
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -30,7 +30,7 @@ type SSEBroker struct {
 // NewSSEBroker constructs a ready-to-use SSE broker.
 func NewSSEBroker() *SSEBroker {
 	return &SSEBroker{
-		clients: make(map[chan model.SSEMessage]struct{}),
+		clients: make(map[chan []byte]struct{}),
 		done:    make(chan struct{}),
 	}
 }
@@ -42,11 +42,19 @@ func (b *SSEBroker) Close() {
 
 // Broadcast sends a message to all connected clients without blocking slow receivers.
 func (b *SSEBroker) Broadcast(msg model.SSEMessage) {
+	payload, err := json.Marshal(msg.Data)
+	if err != nil {
+		return
+	}
+	if msg.Event == "" {
+		msg.Event = "message"
+	}
+	frame := fmt.Appendf(nil, "event: %s\ndata: %s\n\n", msg.Event, payload)
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	for ch := range b.clients {
 		select {
-		case ch <- msg:
+		case ch <- frame:
 		default:
 			// Drop if client buffer is full; client will refresh on next scan_complete.
 		}
@@ -66,7 +74,7 @@ func (b *SSEBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 	}
-	ch := make(chan model.SSEMessage, 32)
+	ch := make(chan []byte, 32)
 	b.mu.Lock()
 	if len(b.clients) >= maxSSEClients {
 		b.mu.Unlock()
@@ -92,17 +100,17 @@ func (b *SSEBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// send writes one frame under a fresh write deadline and reports whether the stream is still usable.
-	send := func(frame string) bool {
+	send := func(frame []byte) bool {
 		// ErrNotSupported (e.g. a test recorder) just means no deadline; the write itself still runs.
 		_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
-		if _, err := fmt.Fprint(w, frame); err != nil {
+		if _, err := w.Write(frame); err != nil {
 			return false
 		}
 		return rc.Flush() == nil
 	}
 
 	// Initial hello comment so the browser's EventSource transitions to open immediately.
-	if !send(": connected\n\n") {
+	if !send([]byte(": connected\n\n")) {
 		return
 	}
 
@@ -117,19 +125,11 @@ func (b *SSEBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case <-b.done:
 			return
 		case <-heartbeat.C:
-			if !send(": ping\n\n") {
+			if !send([]byte(": ping\n\n")) {
 				return
 			}
-		case msg := <-ch:
-			payload, err := json.Marshal(msg.Data)
-			if err != nil {
-				continue
-			}
-			evName := msg.Event
-			if evName == "" {
-				evName = "message"
-			}
-			if !send(fmt.Sprintf("event: %s\ndata: %s\n\n", evName, payload)) {
+		case frame := <-ch:
+			if !send(frame) {
 				return
 			}
 		}

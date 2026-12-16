@@ -3,13 +3,17 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -486,4 +490,270 @@ func parseIntQuery(r *http.Request, key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+type deviceInput struct {
+	MAC    string  `json:"mac"`
+	Name   *string `json:"name"`
+	LastIP *string `json:"lastIP"`
+	model.DeviceUpdate
+}
+
+func assign[T any](dst, src *T) {
+	if src != nil {
+		*dst = *src
+	}
+}
+
+func (s *Server) saveDevice(ctx context.Context, in deviceInput, extra map[string]string) (*model.Device, error) {
+	d, err := s.store.GetDevice(ctx, in.MAC)
+	if errors.Is(err, sql.ErrNoRows) {
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		d = &model.Device{MAC: in.MAC, FirstSeen: now, LastSeen: now, Source: "manual", Status: model.StatusOffline, IsRandomMAC: model.IsLocallyAdministeredMAC(in.MAC)}
+		if s.ouiDB != nil {
+			d.Vendor = s.ouiDB.Lookup(in.MAC)
+		}
+		if extra != nil {
+			d.Source = "csv"
+			if v, ok := extra["vendor"]; ok {
+				d.Vendor = v
+			}
+			d.IPv6 = extra["ipv6"]
+			switch status := model.DeviceStatus(extra["status"]); status {
+			case model.StatusOnline, model.StatusDown:
+				d.Status = status
+			default:
+				d.Status = model.StatusOffline
+			}
+			if t, e := time.Parse(time.RFC3339Nano, extra["firstseen"]); e == nil {
+				d.FirstSeen = t
+			}
+			if t, e := time.Parse(time.RFC3339Nano, extra["lastseen"]); e == nil {
+				d.LastSeen = t
+			}
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	assign(&d.Name, in.Name)
+	assign(&d.LastIP, in.LastIP)
+	assign(&d.CustomName, in.CustomName)
+	assign(&d.Owner, in.Owner)
+	assign(&d.Type, in.Type)
+	assign(&d.Comments, in.Comments)
+	assign(&d.IsFavorite, in.IsFavorite)
+	assign(&d.IsArchived, in.IsArchived)
+	assign(&d.AlertDown, in.AlertDown)
+	assign(&d.AlertEvents, in.AlertEvents)
+	assign(&d.StaticIP, in.StaticIP)
+	assign(&d.IsNew, in.IsNew)
+	return d, s.store.UpsertDevice(ctx, *d)
+}
+
+func (s *Server) handleAddDevice(w http.ResponseWriter, r *http.Request) {
+	var in deviceInput
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+		writeError(w, 400, "invalid JSON")
+		return
+	}
+	in.MAC = model.NormalizeMAC(in.MAC)
+	if in.MAC == "" {
+		writeError(w, 400, "invalid mac")
+		return
+	}
+	d, err := s.saveDevice(r.Context(), in, nil)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, d)
+}
+
+func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		MACs   []string            `json:"macs"`
+		Update *model.DeviceUpdate `json:"update"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil || len(in.MACs) == 0 || in.Update == nil {
+		writeError(w, 400, "macs and update required")
+		return
+	}
+	n, err := s.store.BulkUpdateDevices(r.Context(), in.MACs, *in.Update)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]int64{"updated": n})
+}
+
+func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
+	devices, err := s.store.ListDevices(r.Context(), store.DeviceFilter{})
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="devices.csv"`)
+	out := csv.NewWriter(w)
+	out.UseCRLF = true
+	defer out.Flush()
+	if err := out.Write([]string{"mac", "name", "customName", "owner", "type", "vendor", "lastIP", "ipv6", "status", "isFavorite", "isArchived", "alertDown", "alertEvents", "comments", "firstSeen", "lastSeen"}); err != nil {
+		return
+	}
+	for _, d := range devices {
+		if err := out.Write([]string{d.MAC, d.Name, d.CustomName, d.Owner, d.Type, d.Vendor, d.LastIP, d.IPv6, string(d.Status), strconv.FormatBool(d.IsFavorite), strconv.FormatBool(d.IsArchived), strconv.FormatBool(d.AlertDown), strconv.FormatBool(d.AlertEvents), d.Comments, d.FirstSeen.Format(time.RFC3339Nano), d.LastSeen.Format(time.RFC3339Nano)}); err != nil {
+			return
+		}
+	}
+}
+
+func isCSVImport(r *http.Request) bool {
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return r.URL.Path == "/api/devices/import.csv" && r.Method == "POST" && err == nil && mt == "text/csv"
+}
+
+func csvHeader(key string) string {
+	key = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(key, "\ufeff")))
+	key = strings.TrimPrefix(key, "dev")
+	switch key {
+	case "favorite":
+		return "isfavorite"
+	case "archived":
+		return "isarchived"
+	}
+	return key
+}
+
+func csvDevice(row map[string]string) deviceInput {
+	str := func(key string) *string {
+		v, ok := row[key]
+		if !ok {
+			return nil
+		}
+		return &v
+	}
+	flag := func(key string) *bool {
+		v, ok := row[key]
+		if !ok {
+			return nil
+		}
+		v = strings.TrimSpace(v)
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			switch strings.ToLower(v) {
+			case "yes", "on":
+				b = true
+			case "no", "off", "":
+				b = false
+			default:
+				return nil
+			}
+		}
+		return &b
+	}
+	return deviceInput{MAC: model.NormalizeMAC(row["mac"]), Name: str("name"), LastIP: str("lastip"), DeviceUpdate: model.DeviceUpdate{
+		CustomName: str("customname"), Owner: str("owner"), Type: str("type"), Comments: str("comments"),
+		IsFavorite: flag("isfavorite"), IsArchived: flag("isarchived"), AlertDown: flag("alertdown"), AlertEvents: flag("alertevents"), StaticIP: flag("staticip"),
+	}}
+}
+
+func (s *Server) handleImportCSV(w http.ResponseWriter, r *http.Request) {
+	var body io.Reader = http.MaxBytesReader(w, r.Body, 16<<20)
+	if isJSONContent(r) {
+		var in struct {
+			CSV string `json:"csv"`
+		}
+		if err := json.NewDecoder(body).Decode(&in); err != nil {
+			writeError(w, 400, "invalid JSON")
+			return
+		}
+		body = strings.NewReader(in.CSV)
+	} else if !isCSVImport(r) {
+		writeError(w, 415, "expected text/csv or application/json")
+		return
+	}
+	reader := csv.NewReader(body)
+	header, err := reader.Read()
+	hasMAC := false
+	for i, k := range header {
+		header[i] = csvHeader(k)
+		hasMAC = hasMAC || header[i] == "mac"
+	}
+	if err != nil || !hasMAC {
+		writeError(w, 400, "CSV requires a mac or devMAC column")
+		return
+	}
+	imported, skipped := 0, 0
+	for {
+		record, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if errors.Is(err, csv.ErrFieldCount) {
+			skipped++
+			continue
+		}
+		if err != nil {
+			writeError(w, 400, "invalid CSV")
+			return
+		}
+		row := make(map[string]string, len(header))
+		for i, k := range header {
+			row[k] = record[i]
+		}
+		in := csvDevice(row)
+		if in.MAC == "" {
+			skipped++
+			continue
+		}
+		if _, err := s.saveDevice(r.Context(), in, row); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
+		imported++
+	}
+	writeJSON(w, 200, map[string]int{"imported": imported, "skipped": skipped})
+}
+
+func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
+	dir, err := os.MkdirTemp("", "netalertx-backup-*")
+	if err != nil {
+		writeError(w, 500, "cannot create temporary directory")
+		return
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	path := filepath.Join(dir, "netalertx-backup.db")
+	if err := s.store.BackupTo(r.Context(), path); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-sqlite3")
+	w.Header().Set("Content-Disposition", `attachment; filename="netalertx-backup.db"`)
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeFile(w, r, path)
+}
+
+func (s *Server) handleWAN(w http.ResponseWriter, r *http.Request) {
+	if s.wan == nil {
+		writeError(w, 503, "WAN monitor unavailable")
+		return
+	}
+	if r.Method == "POST" {
+		writeJSON(w, 200, s.wan.CheckNow(r.Context()))
+		return
+	}
+	writeJSON(w, 200, s.wan.Status())
+}
+
+func (s *Server) handleOUIRefresh(w http.ResponseWriter, r *http.Request) {
+	if s.ouiDB == nil {
+		writeError(w, 503, "OUI database unavailable")
+		return
+	}
+	n, err := s.ouiDB.Refresh(r.Context(), filepath.Join(s.cfgMgr.Get().DataDir, "oui.tsv.gz"))
+	if err != nil {
+		writeError(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]int{"entries": n})
 }

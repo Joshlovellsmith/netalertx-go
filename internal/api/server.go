@@ -21,6 +21,7 @@ type Server struct {
 	cfgMgr    *config.Manager
 	store     *store.Store
 	engine    *scanner.Engine
+	wan       *scanner.WANMonitor
 	notifier  *notify.Dispatcher
 	ouiDB     *oui.Database
 	broker    *SSEBroker
@@ -60,6 +61,9 @@ func NewServer(
 	return s
 }
 
+// SetWANMonitor attaches the monitor before serving requests.
+func (s *Server) SetWANMonitor(w *scanner.WANMonitor) { s.wan = w }
+
 // registerRoutes attaches every API route, the SSE stream and the embedded UI to the mux.
 func (s *Server) registerRoutes() {
 	// Health & Auth (public)
@@ -73,7 +77,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/system", s.handleSystem)
 	s.mux.HandleFunc("GET /api/history", s.handleHistory)
 
+	s.mux.HandleFunc("GET /api/backup/db", s.handleBackup)
+	s.mux.HandleFunc("GET /api/wan", s.handleWAN)
+	s.mux.HandleFunc("POST /api/wan/check", s.handleWAN)
+	s.mux.HandleFunc("POST /api/oui/refresh", s.handleOUIRefresh)
+	s.mux.HandleFunc("POST /mcp", s.handleMCP)
+	s.mux.HandleFunc("GET /mcp", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Allow", "POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	})
+
 	// Devices
+	s.mux.HandleFunc("POST /api/devices", s.handleAddDevice)
+	s.mux.HandleFunc("POST /api/devices/bulk", s.handleBulk)
+	s.mux.HandleFunc("GET /api/devices/export.csv", s.handleExportCSV)
+	s.mux.HandleFunc("POST /api/devices/import.csv", s.handleImportCSV)
 	s.mux.HandleFunc("GET /api/devices", s.handleListDevices)
 	s.mux.HandleFunc("GET /api/devices/{mac}", s.handleGetDevice)
 	s.mux.HandleFunc("PATCH /api/devices/{mac}", s.handleUpdateDevice)
@@ -112,7 +130,7 @@ func (s *Server) registerRoutes() {
 // bearer token when a password is set) and browser-CSRF defenses on mutating requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" {
 		cfg := s.cfgMgr.Get()
 		bearer := bearerMatches(r, cfg.APIToken)
 		if cfg.Password != "" && !publicAPIPaths[r.URL.Path] && !bearer && !sessionValid(r, cfg, time.Now()) {
@@ -125,7 +143,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusForbidden, "cross-origin request rejected")
 				return
 			}
-			if requiresJSON(r) && !isJSONContent(r) {
+			if requiresJSON(r) && !isJSONContent(r) && !isCSVImport(r) {
 				writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 				return
 			}

@@ -23,8 +23,9 @@ body { margin: 0; min-width: 300px; font-size: 14px; }
 body:has(.drawer[open]) { overflow: hidden; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button, input, select, textarea { border: 1px solid var(--line); border-radius: 7px; background: var(--raised); }
-button { min-height: 36px; padding: 7px 12px; cursor: pointer; }
-button:hover:not(:disabled) { border-color: var(--accent); }
+button, .button-link { min-height: 36px; padding: 7px 12px; cursor: pointer; }
+.button-link { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 7px; background: var(--raised); color: inherit; text-decoration: none; }
+button:hover:not(:disabled), .button-link:hover { border-color: var(--accent); }
 button:disabled { opacity: .55; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input, select, textarea { min-width: 0; padding: 8px 10px; }
@@ -49,6 +50,9 @@ h3 { font-size: 15px; }
 .dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
 .live .dot { color: var(--warning); }
 .live[data-connected="true"] .dot { color: var(--online); box-shadow: 0 0 9px #55dbad60; }
+.wan-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 4px 8px; border-radius: 999px; color: var(--muted); font: 12px var(--mono); white-space: nowrap; }
+.wan-pill[data-status="online"] .dot { color: var(--online); }
+.wan-pill[data-status="offline"] .dot { color: var(--down); }
 .spinner { width: 13px; height: 13px; border: 2px solid #ffffff55; border-top-color: white; border-radius: 50%; animation: spin .7s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .overview { padding: 30px 0 22px; }
@@ -84,6 +88,8 @@ th button { min-height: 24px; padding: 0; border: 0; background: none; color: in
 th button:hover, th[aria-sort] button { color: var(--accent); }
 .device-row { cursor: pointer; }
 .device-row:hover, .device-row:focus-within { background: #202332; }
+.selection-cell { width: 1%; }
+.selection-cell input { display: block; cursor: pointer; }
 .name-cell { min-width: 165px; overflow-wrap: anywhere; }
 .device-name { padding: 0; min-height: 22px; border: 0; background: none; text-align: left; font-weight: 650; }
 .device-name:hover { color: var(--accent); }
@@ -98,6 +104,11 @@ th button:hover, th[aria-sort] button { color: var(--accent); }
 .panel-message.error, .message.error { color: var(--down); }
 #stats-error { margin-top: 8px; }
 .toolbar, .actions, .legend { flex-wrap: wrap; }
+.action-bar { margin: 0 18px 14px; }
+.action-bar h3 { margin-right: 4px; }
+.bulk-bar { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
+.bulk-bar button { min-height: 30px; padding: 4px 8px; font-size: 12px; }
+#selection-count { margin-right: auto; }
 .toolbar label { display: flex; align-items: center; gap: 7px; color: var(--muted); }
 .event-item, .session-item { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 11px 18px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .event-item .badge { margin-right: 8px; }
@@ -135,7 +146,12 @@ textarea { min-height: 72px; resize: vertical; }
 .drawer-section h3 { margin-bottom: 9px; }
 .drawer-section .actions { margin-top: 12px; }
 .drawer-section .event-item, .drawer-section .session-item { padding-inline: 0; }
-.login { width: min(calc(100% - 32px), 380px); padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); box-shadow: 0 24px 70px #0008; }
+.login, .modal { width: min(calc(100% - 32px), 380px); padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); box-shadow: 0 24px 70px #0008; }
+.modal { width: min(calc(100% - 32px), 500px); }
+.modal::backdrop { background: #070810ad; }
+.modal-form { display: grid; gap: 14px; padding: 18px; }
+.modal-form .primary { justify-self: end; }
+.modal-form .message { margin: 0; }
 .login::backdrop { background: #070810e6; backdrop-filter: blur(4px); }
 .login-form { display: grid; gap: 12px; padding: 24px; }
 .login-form h2 { margin: 6px 0 0; }
@@ -151,6 +167,7 @@ textarea { min-height: 72px; resize: vertical; }
 
 @media (max-width: 880px) {
   .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .scan-controls { flex-wrap: wrap; justify-content: flex-end; }
 }
 @media (max-width: 560px) {
   .shell { width: calc(100% - 24px); }

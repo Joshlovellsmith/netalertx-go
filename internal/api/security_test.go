@@ -87,8 +87,12 @@ func TestLoginSessionFlow(t *testing.T) {
 
 	// Tampered and expired sessions are rejected.
 	exp, _, _ := strings.Cut(sess.Value, ".")
+	flipLast := "0"
+	if sess.Value[len(sess.Value)-1] == '0' {
+		flipLast = "1"
+	}
 	for name, val := range map[string]string{
-		"tampered mac":    sess.Value[:len(sess.Value)-1] + "0",
+		"tampered mac":    sess.Value[:len(sess.Value)-1] + flipLast,
 		"extended expiry": exp + "9." + strings.SplitN(sess.Value, ".", 2)[1],
 		"garbage":         "nope",
 		"expired": func() string {
