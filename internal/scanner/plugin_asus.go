@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -112,7 +113,7 @@ func ParseAsusClientList(raw []byte, now time.Time) ([]model.Observation, error)
 		if err := json.Unmarshal(value, &c); err != nil {
 			return nil, err
 		}
-		if c.IsOnline != "1" && (c.IsOnline != "" || c.IP == "") {
+		if c.IsOnline != "1" {
 			continue
 		}
 		mac := model.NormalizeMAC(c.MAC)
@@ -122,13 +123,21 @@ func ParseAsusClientList(raw []byte, now time.Time) ([]model.Observation, error)
 		if mac == "" {
 			continue
 		}
+		var ip, ipv6 string
+		if addr, err := netip.ParseAddr(strings.TrimSpace(c.IP)); err == nil {
+			if addr.Is4() {
+				ip = addr.String()
+			} else if addr.Is6() {
+				ipv6 = addr.String()
+			}
+		}
 		if strings.TrimSpace(c.NickName) != "" {
 			c.Name = c.NickName
 		}
 		if strings.EqualFold(strings.TrimSpace(c.Vendor), "unknown") {
 			c.Vendor = ""
 		}
-		out = append(out, model.Observation{MAC: mac, IP: c.IP, Hostname: c.Name, Vendor: c.Vendor, Interface: "asuswrt", Source: "asuswrt", SeenAt: now})
+		out = append(out, model.Observation{MAC: mac, IP: ip, IPv6: ipv6, Hostname: c.Name, Vendor: c.Vendor, Interface: "asuswrt", Source: "asuswrt", SeenAt: now})
 	}
 	return out, nil
 }

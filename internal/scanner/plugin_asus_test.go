@@ -13,9 +13,10 @@ import (
 
 const asusList = `{"get_clientlist":{"maclist":[],"metadata":42,
  "00:1A:2B:03:04:05":{"name":"phone","nickName":"Kitchen","ip":"10.1.2.3","vendor":"Example","isOnline":"1"},
- "device":{"mac":"00:1a:2b:03:04:06","ip":"10.1.2.4","name":"Laptop","vendor":"unknown"},
+ "device":{"mac":"00:1a:2b:03:04:06","ip":"10.1.2.4","name":"Laptop","vendor":"unknown","isOnline":"1"},
  "00:1a:2b:03:04:07":{"ip":"10.1.2.5","isOnline":"0"},
- "00:1a:2b:03:04:08":{}}}`
+ "00:1a:2b:03:04:08":{},
+ "00:1a:2b:03:04:09":{"ip":"10.1.2.6","name":"CachedClient"}}}`
 
 func TestParseAsusClientList(t *testing.T) {
 	now := time.Now()
@@ -31,6 +32,13 @@ func TestParseAsusClientList(t *testing.T) {
 	laptop := byMAC["00:1a:2b:03:04:06"]
 	if byMAC[mac] != want || laptop.Hostname != "Laptop" || laptop.Vendor != "" {
 		t.Fatal(obs)
+	}
+	if _, ok := byMAC["00:1a:2b:03:04:09"]; ok {
+		t.Fatal("included cached entry without isOnline=1")
+	}
+	obsOfflineIP, err := ParseAsusClientList([]byte(`{"get_clientlist":{"00:1a:2b:03:04:0a":{"ip":"offline","name":"NoLease","isOnline":"1"}}}`), now)
+	if err != nil || len(obsOfflineIP) != 1 || obsOfflineIP[0].IP != "" {
+		t.Fatalf("expected non-IP 'offline' to be cleared, got %+v err=%v", obsOfflineIP, err)
 	}
 	if _, err := ParseAsusClientList([]byte(`{"error_status":"1"}`), now); err == nil {
 		t.Fatal("accepted error payload")
