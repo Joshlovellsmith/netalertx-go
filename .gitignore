@@ -3,5 +3,19 @@ data/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
 *.log
+*.bak
+*.backup
 .DS_Store
+
+# Local secrets, runtime config, and private keys
+.env
+.env.*
+!.env.example
+config.json
+*.pem
+*.key
+*.p12
+*.crt

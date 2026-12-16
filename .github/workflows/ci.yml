@@ -33,6 +33,20 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+  secrets-pii:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+      - name: Install gitleaks
+        run: go install github.com/gitleaks/gitleaks/v8@v8.30.1
+      - name: Check for secrets and PII
+        run: ./scripts/check-secrets-pii.sh --all
+
   macos-arm64:
     runs-on: macos-15
     steps:

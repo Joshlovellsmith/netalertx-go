@@ -2,7 +2,7 @@ APP := netalertx
 BIN_DIR := bin
 
 .PHONY: all build build-darwin-arm64 build-darwin-amd64 build-linux test vet vet-darwin lint deadcode vuln clean \
-	format-check verify-fast fuzz ui-smoke verify
+	format-check secrets-check install-hooks verify-fast fuzz ui-smoke verify
 
 all: test build
 
@@ -51,6 +51,13 @@ format-check:
 		exit 1; \
 	fi
 
+secrets-check:
+	./scripts/check-secrets-pii.sh --all
+
+install-hooks:
+	git config core.hooksPath .githooks
+	@printf 'Installed git hooks from .githooks (pre-commit secrets/PII guard active)\n'
+
 verify-fast: format-check vet vet-darwin lint test
 	node --check internal/web/static/app.js
 
@@ -68,7 +75,7 @@ fuzz:
 ui-smoke: build
 	node scripts/ui-smoke.mjs
 
-verify: verify-fast deadcode build-darwin-arm64 build-linux ui-smoke
+verify: verify-fast secrets-check deadcode build-darwin-arm64 build-linux ui-smoke
 
 clean:
 	rm -rf $(BIN_DIR)

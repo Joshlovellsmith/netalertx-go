@@ -1,0 +1,58 @@
+title = "netalertx-go secrets and PII guard"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Repo-wide allowlist for public IEEE OUI table and gitleaks config"
+paths = [
+  '''^internal/oui/oui\.txt$''',
+  '''^\.gitleaks\.toml$''',
+  '''^bin/''',
+]
+
+[[rules]]
+id = "tailscale-key"
+description = "Tailscale auth, API, or OAuth key"
+regex = '''\btskey-(?:auth|api|client|ephemeral)-[A-Za-z0-9_-]{10,}\b'''
+tags = ["secret", "tailscale"]
+
+[[rules]]
+id = "ntfy-access-token"
+description = "ntfy access token"
+regex = '''\btk_[a-z0-9]{20,}\b'''
+tags = ["secret", "ntfy"]
+
+[[rules]]
+id = "tailscale-magicdns"
+description = "Personal Tailscale MagicDNS tailnet domain"
+regex = '''\b[a-z0-9-]+\.tail[a-z0-9]{4,}\.ts\.net\b'''
+tags = ["pii", "tailscale"]
+[rules.allowlist]
+regexes = [
+  '''\.example\.ts\.net$''',
+]
+
+[[rules]]
+id = "local-user-path"
+description = "Hardcoded local user home directory path"
+regex = '''(?:/Users/|/home/|C:\\Users\\)([A-Za-z0-9._-]+)/'''
+tags = ["pii", "path"]
+[rules.allowlist]
+regexes = [
+  '''(?:/Users/|/home/|C:\\Users\\)(?:user|youruser|custom|runner|example|netalertx|alice|bob|test|ubuntu)/''',
+]
+
+[[rules]]
+id = "personal-email"
+description = "Personal email address"
+regex = '''\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'''
+tags = ["pii", "email"]
+[rules.allowlist]
+regexes = [
+  '''@users\.noreply\.github\.com$''',
+  '''^noreply@github\.com$''',
+  '''^git@github\.com$''',
+  '''@example\.(?:com|org|net)$''',
+  '''@localhost$''',
+]
