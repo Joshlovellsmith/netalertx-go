@@ -146,8 +146,8 @@ func transitionObserved(d model.Device, from PresenceState, in PresenceInput) Pr
 	case PresenceOffline, PresenceDown:
 		events = append(events, model.EventConnected)
 		sessionAction = SessionOpen
-	case PresenceOnline, PresenceGrace:
-		// Already online; keep existing session open.
+	case PresenceOnline, PresenceGrace, PresenceArchived:
+		// Already online (or guarded earlier for archived); keep existing session state.
 	}
 
 	if o.IP != "" {

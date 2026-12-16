@@ -39,7 +39,7 @@ func DiscoverInterfaces(allowed []string) ([]model.NetInterface, error) {
 	var local net.IP
 	if c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 80}); err == nil {
 		local = c.LocalAddr().(*net.UDPAddr).IP
-		c.Close()
+		_ = c.Close()
 	}
 	out := make([]model.NetInterface, 0, len(ifs))
 	for _, i := range ifs {

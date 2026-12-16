@@ -183,6 +183,7 @@ func (m *Manager) saveLocked() error {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
+	//nolint:gosec // G117: config.json intentionally persists local tokens with 0600 permissions.
 	data, err := json.MarshalIndent(m.cfg, "", "  ")
 	if err != nil {
 		return err

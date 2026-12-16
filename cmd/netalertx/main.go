@@ -19,6 +19,12 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	var (
 		configPath = flag.String("config", "", "path to config.json (default: OS data dir)")
 		listen     = flag.String("listen", "", "override listen address (e.g. 0.0.0.0)")
@@ -29,7 +35,7 @@ func main() {
 
 	cfgMgr, err := config.Load(*configPath)
 	if err != nil {
-		log.Fatalf("load config: %v", err)
+		return fmt.Errorf("load config: %w", err)
 	}
 	cfg := cfgMgr.Get()
 	if *listen != "" {
@@ -41,7 +47,7 @@ func main() {
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
-		log.Fatalf("open store (%s): %v", cfg.DBPath, err)
+		return fmt.Errorf("open store (%s): %w", cfg.DBPath, err)
 	}
 	defer func() {
 		if err := st.Close(); err != nil {
@@ -51,7 +57,7 @@ func main() {
 
 	ouiDB, err := oui.LoadEmbedded()
 	if err != nil {
-		log.Fatalf("load embedded OUI database: %v", err)
+		return fmt.Errorf("load embedded OUI database: %w", err)
 	}
 
 	broker := api.NewSSEBroker()
@@ -66,11 +72,11 @@ func main() {
 	if *scanOnce {
 		summary, err := engine.TriggerScan(ctx)
 		if err != nil {
-			log.Fatalf("scan-once failed: %v", err)
+			return fmt.Errorf("scan-once failed: %w", err)
 		}
 		log.Printf("scan complete: observed=%d events=%d duration=%dms passiveOnly=%v",
 			summary.Observed, summary.Events, summary.DurationMS, summary.PassiveOnly)
-		return
+		return nil
 	}
 
 	go engine.Start(ctx)
@@ -81,7 +87,8 @@ func main() {
 		addr, runtime.GOOS, runtime.GOARCH, ouiDB.Count(), scanner.ArpScanAvailable(), cfg.DBPath)
 
 	if err := srv.ListenAndServe(ctx, addr); err != nil {
-		log.Fatalf("server error: %v", err)
+		return fmt.Errorf("server error: %w", err)
 	}
 	log.Printf("NetAlertX-Go shut down cleanly")
+	return nil
 }

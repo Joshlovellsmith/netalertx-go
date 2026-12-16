@@ -407,6 +407,7 @@ func TestTransitionPresence_SessionBalanceInvariant(t *testing.T) {
 			openSessions++
 		case SessionClose:
 			openSessions--
+		case SessionNone:
 		}
 		if openSessions < 0 || openSessions > 1 {
 			t.Fatalf("step %d (%s): session balance invariant violated: openSessions=%d", i, step.trigger, openSessions)

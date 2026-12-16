@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Joshlovellsmith/netalertx-go/internal/model"
+	// Register pure-Go SQLite driver for database/sql.
 	_ "modernc.org/sqlite"
 )
 
@@ -256,6 +257,7 @@ func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter) ([]model.D
 	}
 	q := "SELECT " + deviceColumns + " FROM devices"
 	if len(where) > 0 {
+		//nolint:gosec // G202: static column predicates with bound ? parameters.
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
 	q += " ORDER BY last_seen DESC, mac ASC"
@@ -264,7 +266,7 @@ func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter) ([]model.D
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []model.Device{}
 	for rows.Next() {
 		d, err := scanDevice(rows)
@@ -349,6 +351,7 @@ func (s *Store) UpdateDevice(ctx context.Context, mac string, upd model.DeviceUp
 
 	if len(sets) > 0 {
 		args = append(args, mac)
+		//nolint:gosec // G202: static column assignments with bound ? parameters.
 		res, err := s.db.ExecContext(ctx, "UPDATE devices SET "+strings.Join(sets, ", ")+" WHERE mac = ?", args...)
 		if err != nil {
 			return nil, err
@@ -389,7 +392,7 @@ func (s *Store) ListAllDevicesMap(ctx context.Context) (map[string]model.Device,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make(map[string]model.Device)
 	for rows.Next() {
 		d, err := scanDevice(rows)
@@ -429,6 +432,7 @@ func (s *Store) ListEvents(ctx context.Context, mac string, eventType string, li
 	}
 	q := "SELECT id, mac, device_name, ip, type, details, timestamp, pending FROM events"
 	if len(where) > 0 {
+		//nolint:gosec // G202: static column predicates with bound ? parameters.
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
 	q += " ORDER BY timestamp DESC, id DESC LIMIT ?"
@@ -438,7 +442,7 @@ func (s *Store) ListEvents(ctx context.Context, mac string, eventType string, li
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []model.Event{}
 	for rows.Next() {
 		var ev model.Event
@@ -492,7 +496,7 @@ func (s *Store) ListSessions(ctx context.Context, mac string, limit int) ([]mode
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	now := time.Now().UTC()
 	out := []model.Session{}
 	for rows.Next() {
@@ -534,7 +538,7 @@ func (s *Store) ListOnlineHistory(ctx context.Context, since time.Time, limit in
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []model.OnlineHistoryPoint{}
 	for rows.Next() {
 		var p model.OnlineHistoryPoint

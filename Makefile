@@ -1,7 +1,7 @@
 APP := netalertx
 BIN_DIR := bin
 
-.PHONY: all build build-darwin-arm64 build-darwin-amd64 build-linux test vet clean \
+.PHONY: all build build-darwin-arm64 build-darwin-amd64 build-linux test vet vet-darwin lint deadcode vuln clean \
 	format-check verify-fast fuzz ui-smoke verify
 
 all: test build
@@ -28,6 +28,22 @@ test:
 vet:
 	go vet ./...
 
+vet-darwin:
+	GOOS=darwin GOARCH=arm64 go vet ./...
+
+lint:
+	golangci-lint run ./...
+
+deadcode:
+	@out=$$(deadcode ./cmd/netalertx) || exit $$?; \
+	if [ -n "$$out" ]; then \
+		printf 'Unreachable code detected:\n%s\n' "$$out" >&2; \
+		exit 1; \
+	fi
+
+vuln:
+	govulncheck ./...
+
 format-check:
 	@files=$$(gofmt -l .) || exit $$?; \
 	if [ -n "$$files" ]; then \
@@ -35,7 +51,7 @@ format-check:
 		exit 1; \
 	fi
 
-verify-fast: format-check vet test
+verify-fast: format-check vet vet-darwin lint test
 	node --check internal/web/static/app.js
 
 fuzz:
@@ -52,7 +68,7 @@ fuzz:
 ui-smoke: build
 	node scripts/ui-smoke.mjs
 
-verify: verify-fast build-darwin-arm64 build-linux ui-smoke
+verify: verify-fast deadcode build-darwin-arm64 build-linux ui-smoke
 
 clean:
 	rm -rf $(BIN_DIR)

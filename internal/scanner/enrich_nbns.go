@@ -49,7 +49,8 @@ func ResolveNBNSBatch(ctx context.Context, ips []string) map[string]string {
 				if ctx.Err() != nil {
 					return
 				}
-				conn, err := net.DialTimeout("udp4", net.JoinHostPort(ip, "137"), 300*time.Millisecond)
+				dialer := net.Dialer{Timeout: 300 * time.Millisecond}
+				conn, err := dialer.DialContext(ctx, "udp4", net.JoinHostPort(ip, "137"))
 				if err != nil {
 					continue
 				}

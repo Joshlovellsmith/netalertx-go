@@ -26,7 +26,7 @@ func LoadEmbedded() (*Database, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer zr.Close()
+	defer func() { _ = zr.Close() }()
 
 	entries := make(map[string]string, 40000)
 	sc := bufio.NewScanner(zr)

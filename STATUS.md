@@ -10,10 +10,12 @@ Native Go v0.2 — hardened, fuzz-tested, and verified end-to-end:
   - 3 Go fuzzers (`FuzzParseDNSPTRResponse`, `FuzzParseNBNSResponse`, `FuzzParseNeighborOutputs`) verified across 1M+ executions with zero crashes/hangs.
   - Hardened atomic `0600` config persistence, constant-time auth check (non-empty token), redacted password in `/api/config`, clean SSE shutdown (`SSEBroker.Close()`), and 15s write deadline + 25s heartbeat to evict stuck SSE clients.
 - **Automated Verification & CI**:
-  - `make verify-fast` (`gofmt`, `go vet`, `go test -race ./...`, `node --check`)
+  - `make verify-fast` (`gofmt`, `go vet`, `GOOS=darwin GOARCH=arm64 go vet`, `golangci-lint` v2 with `gosec`/`exhaustive`/`noctx`/`bodyclose`/`sqlclosecheck`/`rowserrcheck`/`gocritic`/`revive`, `go test -race ./...`, `node --check`)
+  - `make deadcode` (unreachable function check — zero dead code)
+  - `make vuln` (`govulncheck ./...` call-graph vulnerability scanner — zero third-party CVEs)
   - `make fuzz` (smoke fuzz pass on packet/neighbor parsers)
   - `make ui-smoke` (zero-dep headless Chromium smoke test verifying dashboard + all tabs load with zero JS exceptions or console errors)
-  - `make verify` (full local verification + `darwin/arm64` and `linux/amd64` cross-builds)
+  - `make verify` (full local verification + `deadcode` + `darwin/arm64` and `linux/amd64` cross-builds + `ui-smoke`)
   - `.github/workflows/ci.yml` on push/PR to `main`.
 
 ## Next Steps

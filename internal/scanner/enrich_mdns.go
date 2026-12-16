@@ -44,7 +44,8 @@ func QueryMDNS(ctx context.Context, ips []string, timeout time.Duration) map[str
 					continue
 				}
 				q := buildReversePTRQuery(addr)
-				conn, err := net.DialTimeout("udp4", net.JoinHostPort(ip, "5353"), timeout)
+				dialer := net.Dialer{Timeout: timeout}
+				conn, err := dialer.DialContext(ctx, "udp4", net.JoinHostPort(ip, "5353"))
 				if err != nil {
 					continue
 				}
@@ -78,6 +79,10 @@ func buildReversePTRQuery(addr netip.Addr) []byte {
 	pkt := make([]byte, 12, 64)
 	binary.BigEndian.PutUint16(pkt[4:6], 1) // QDCOUNT=1
 	for _, l := range labels {
+		if len(l) > 63 {
+			l = l[:63]
+		}
+		//nolint:gosec // G115: len(l) is explicitly bounded to <= 63 above.
 		pkt = append(pkt, byte(len(l)))
 		pkt = append(pkt, l...)
 	}

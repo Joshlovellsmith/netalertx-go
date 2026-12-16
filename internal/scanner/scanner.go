@@ -305,6 +305,7 @@ func (e *Engine) reconcile(ctx context.Context, cfg config.Config, now time.Time
 			if err := e.store.CloseOpenSession(ctx, d.MAC, now); err != nil {
 				return err
 			}
+		case SessionNone:
 		}
 		for _, kind := range tr.Events {
 			ev := model.Event{MAC: d.MAC, IP: d.LastIP, DeviceName: d.DisplayName(), Timestamp: now, Type: kind}
