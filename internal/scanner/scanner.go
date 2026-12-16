@@ -123,6 +123,19 @@ func pluginInterface(name string) bool {
 	return name == "asuswrt" || name == "adguard" || name == "tailscale"
 }
 
+func pluginEnabled(cfg config.Config, name string) bool {
+	switch name {
+	case "asuswrt":
+		return cfg.AsusEnabled
+	case "adguard":
+		return cfg.AdGuardEnabled
+	case "tailscale":
+		return cfg.TailscaleEnabled
+	default:
+		return false
+	}
+}
+
 func runPlugins(ctx context.Context, cfg config.Config, scope map[string]bool) ([]model.Observation, map[string]string) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -319,11 +332,14 @@ func (e *Engine) scan(ctx context.Context) (ScanSummary, error) {
 	return summary, nil
 }
 
-func eligibleForMisses(d model.Device, scope map[string]bool, prefixes []netip.Prefix) bool {
+func eligibleForMisses(d model.Device, cfg config.Config, scope map[string]bool, prefixes []netip.Prefix) bool {
+	if pluginInterface(d.Interface) {
+		return scope[d.Interface] || !pluginEnabled(cfg, d.Interface)
+	}
 	if d.Interface != "" && !scope[d.Interface] {
 		return false
 	}
-	return pluginInterface(d.Interface) || inScope(prefixes, d.LastIP, d.IPv6)
+	return inScope(prefixes, d.LastIP, d.IPv6)
 }
 
 func inScope(prefixes []netip.Prefix, ips ...string) bool {
@@ -403,7 +419,7 @@ func (e *Engine) reconcile(ctx context.Context, cfg config.Config, now time.Time
 		if _, ok := seen[mac]; ok {
 			continue
 		}
-		if !eligibleForMisses(d, scope, prefixes) {
+		if !eligibleForMisses(d, cfg, scope, prefixes) {
 			continue
 		}
 		tr := TransitionPresence(d, true, PresenceInput{

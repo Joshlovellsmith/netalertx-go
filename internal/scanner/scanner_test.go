@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -244,5 +245,50 @@ func TestDirectedBroadcast(t *testing.T) {
 		if _, broadcast := directedBroadcast(raw); broadcast != nil {
 			t.Fatal(raw, broadcast)
 		}
+	}
+}
+
+func TestEligibleForMissesDisabledPlugin(t *testing.T) {
+	prefixes := []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}
+	lanScope := map[string]bool{"en0": true}
+
+	for _, tc := range []struct {
+		name   string
+		iface  string
+		ip     string
+		cfg    config.Config
+		scope  map[string]bool
+		wantOK bool
+	}{
+		{"disabled_asus_misses", "asuswrt", "10.0.0.5", config.Config{AsusEnabled: false}, lanScope, true},
+		{"disabled_adguard_misses", "adguard", "10.0.0.6", config.Config{AdGuardEnabled: false}, lanScope, true},
+		{"disabled_tailscale_misses", "tailscale", "100.64.0.10", config.Config{TailscaleEnabled: false}, lanScope, true},
+		{"enabled_failed_asus_protected", "asuswrt", "10.0.0.5", config.Config{AsusEnabled: true}, lanScope, false},
+		{"enabled_failed_adguard_protected", "adguard", "10.0.0.6", config.Config{AdGuardEnabled: true}, lanScope, false},
+		{"enabled_failed_tailscale_protected", "tailscale", "100.64.0.10", config.Config{TailscaleEnabled: true}, lanScope, false},
+		{"enabled_succeeded_tailscale_misses", "tailscale", "100.64.0.10", config.Config{TailscaleEnabled: true}, map[string]bool{"en0": true, "tailscale": true}, true},
+		{"unscoped_physical_iface_protected", "en1", "192.168.1.20", config.Config{}, lanScope, false},
+		{"scoped_physical_in_subnet_misses", "en0", "192.168.1.20", config.Config{}, lanScope, true},
+		{"scoped_physical_out_of_subnet_protected", "en0", "10.0.0.20", config.Config{}, lanScope, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := model.Device{MAC: mac, Interface: tc.iface, LastIP: tc.ip, Status: model.StatusOnline}
+			if got := eligibleForMisses(d, tc.cfg, tc.scope, prefixes); got != tc.wantOK {
+				t.Fatalf("eligibleForMisses(%+v) = %v, want %v", d, got, tc.wantOK)
+			}
+		})
+	}
+
+	// End-to-end reconcile: a Tailscale device stuck online transitions to offline once Tailscale is disabled.
+	s := &memoryStore{devices: map[string]model.Device{
+		mac: {MAC: mac, LastIP: "100.64.0.10", Interface: "tailscale", Status: model.StatusOnline},
+	}}
+	e := NewEngine(nil, s, nil, nil, nil)
+	cfg := config.DefaultConfig()
+	cfg.OfflineGraceScans = 1
+	cfg.TailscaleEnabled = false
+	n, err := e.reconcile(t.Context(), cfg, time.Now(), map[string]model.Observation{}, nil, nil, nil, lanScope, prefixes, false)
+	if err != nil || n != 1 || s.devices[mac].Status != model.StatusOffline || s.closes != 1 {
+		t.Fatalf("reconcile disabled plugin: n=%d err=%v dev=%+v closes=%d", n, err, s.devices[mac], s.closes)
 	}
 }
