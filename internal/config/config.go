@@ -1,0 +1,223 @@
+package config
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"sync"
+)
+
+// Config holds all runtime settings for NetAlertX-Go.
+type Config struct {
+	// Server
+	ListenAddr string `json:"listenAddr"`
+	Port       int    `json:"port"`
+	APIToken   string `json:"apiToken"`
+	Password   string `json:"password,omitempty"`
+
+	// Storage paths
+	DataDir string `json:"dataDir"`
+	DBPath  string `json:"dbPath"`
+	LogDir  string `json:"logDir"`
+
+	// Scanning
+	ScanIntervalSec     int      `json:"scanIntervalSec"`
+	OfflineGraceScans   int      `json:"offlineGraceScans"`
+	ActiveSweep         bool     `json:"activeSweep"`
+	UseArpScan          bool     `json:"useArpScan"`
+	EnableMDNS          bool     `json:"enableMDNS"`
+	EnableNBNS          bool     `json:"enableNBNS"`
+	EnableDNS           bool     `json:"enableDNS"`
+	Subnets             []string `json:"subnets"`
+	Interfaces          []string `json:"interfaces"`
+	SleepWakeGuard      bool     `json:"sleepWakeGuard"`
+	EventRetentionDays  int      `json:"eventRetentionDays"`
+	HistoryRetentionDay int      `json:"historyRetentionDays"`
+
+	// Notifications
+	NotifyNewDevice  bool   `json:"notifyNewDevice"`
+	NotifyDeviceDown bool   `json:"notifyDeviceDown"`
+	NotifyIPChange   bool   `json:"notifyIPChange"`
+	WebhookURL       string `json:"webhookURL,omitempty"`
+	WebhookAuth      string `json:"webhookAuth,omitempty"`
+	NtfyURL          string `json:"ntfyURL,omitempty"`
+	NtfyTopic        string `json:"ntfyTopic,omitempty"`
+	NtfyToken        string `json:"ntfyToken,omitempty"`
+	MacOSNotify      bool   `json:"macOSNotify"`
+}
+
+// Manager provides thread-safe access and persistence for Config.
+type Manager struct {
+	mu   sync.RWMutex
+	path string
+	cfg  Config
+}
+
+// DefaultDataDir returns the idiomatic data directory for the current OS.
+func DefaultDataDir() string {
+	if v := os.Getenv("NETALERTX_DATA"); v != "" {
+		return v
+	}
+	if runtime.GOOS == "darwin" {
+		if os.Geteuid() == 0 {
+			return "/Library/Application Support/NetAlertX"
+		}
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, "Library", "Application Support", "NetAlertX")
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".local", "share", "netalertx")
+	}
+	return "./data"
+}
+
+// DefaultConfig returns sensible, fast defaults for macOS arm64 and Linux.
+func DefaultConfig() Config {
+	dataDir := DefaultDataDir()
+	return Config{
+		ListenAddr:          "0.0.0.0",
+		Port:                20211,
+		APIToken:            generateToken(),
+		DataDir:             dataDir,
+		DBPath:              filepath.Join(dataDir, "netalertx.db"),
+		LogDir:              filepath.Join(dataDir, "logs"),
+		ScanIntervalSec:     60,
+		OfflineGraceScans:   2,
+		ActiveSweep:         true,
+		UseArpScan:          true,
+		EnableMDNS:          true,
+		EnableNBNS:          true,
+		EnableDNS:           true,
+		Subnets:             []string{},
+		Interfaces:          []string{},
+		SleepWakeGuard:      true,
+		EventRetentionDays:  90,
+		HistoryRetentionDay: 30,
+		NotifyNewDevice:     true,
+		NotifyDeviceDown:    true,
+		NotifyIPChange:      false,
+		MacOSNotify:         false,
+	}
+}
+
+// Load reads config from path (creating defaults if missing) and applies env overrides.
+func Load(path string) (*Manager, error) {
+	cfg := DefaultConfig()
+	if path == "" {
+		path = filepath.Join(cfg.DataDir, "config.json")
+	}
+
+	data, err := os.ReadFile(path)
+	if err == nil {
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
+	applyEnvOverrides(&cfg)
+	if cfg.DBPath == "" {
+		cfg.DBPath = filepath.Join(cfg.DataDir, "netalertx.db")
+	}
+	if cfg.LogDir == "" {
+		cfg.LogDir = filepath.Join(cfg.DataDir, "logs")
+	}
+	if cfg.APIToken == "" {
+		cfg.APIToken = generateToken()
+	}
+	if cfg.ScanIntervalSec < 10 {
+		cfg.ScanIntervalSec = 10
+	}
+	if cfg.OfflineGraceScans < 1 {
+		cfg.OfflineGraceScans = 1
+	}
+
+	m := &Manager{path: path, cfg: cfg}
+	if errors.Is(err, os.ErrNotExist) {
+		_ = m.Save()
+	}
+	return m, nil
+}
+
+// Get returns a snapshot copy of the current configuration.
+func (m *Manager) Get() Config {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c := m.cfg
+	c.Subnets = append([]string(nil), m.cfg.Subnets...)
+	c.Interfaces = append([]string(nil), m.cfg.Interfaces...)
+	return c
+}
+
+// Update replaces the configuration and persists it atomically.
+func (m *Manager) Update(fn func(*Config)) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	fn(&m.cfg)
+	if m.cfg.ScanIntervalSec < 10 {
+		m.cfg.ScanIntervalSec = 10
+	}
+	if m.cfg.OfflineGraceScans < 1 {
+		m.cfg.OfflineGraceScans = 1
+	}
+	return m.saveLocked()
+}
+
+// Save writes the current config to disk atomically.
+func (m *Manager) Save() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.saveLocked()
+}
+
+func (m *Manager) saveLocked() error {
+	if err := os.MkdirAll(filepath.Dir(m.path), 0o750); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(m.cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := m.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.path)
+}
+
+func applyEnvOverrides(cfg *Config) {
+	if v := os.Getenv("NETALERTX_LISTEN"); v != "" {
+		cfg.ListenAddr = v
+	}
+	if v := os.Getenv("NETALERTX_PORT"); v != "" {
+		if p, err := strconv.Atoi(v); err == nil && p > 0 {
+			cfg.Port = p
+		}
+	}
+	if v := os.Getenv("NETALERTX_DATA"); v != "" {
+		cfg.DataDir = v
+		cfg.DBPath = filepath.Join(v, "netalertx.db")
+		cfg.LogDir = filepath.Join(v, "logs")
+	}
+	if v := os.Getenv("NETALERTX_DB"); v != "" {
+		cfg.DBPath = v
+	}
+	if v := os.Getenv("NETALERTX_TOKEN"); v != "" {
+		cfg.APIToken = v
+	}
+}
+
+func generateToken() string {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "netalertx-local-token"
+	}
+	return hex.EncodeToString(b)
+}

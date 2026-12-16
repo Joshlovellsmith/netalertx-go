@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>NetAlertX-Go</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">⌁</span><span>NetAlertX<span class="brand-go">-Go</span></span></div>
+      <div class="scan-controls">
+        <span id="live" class="live" role="status"><span class="dot"></span><span>Connecting</span></span>
+        <span id="scan-meta" class="scan-meta">Loading scan status…</span>
+        <button id="scan-button" class="primary" type="button"><span id="scan-spinner" class="spinner" hidden></span><span id="scan-label">Scan Now</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="overview" aria-labelledby="overview-title">
+      <h1 id="overview-title">Network overview</h1>
+      <div id="kpis" class="kpis"></div>
+      <p id="stats-error" class="error" role="status" hidden></p>
+    </section>
+    <nav class="tabs" aria-label="Dashboard views">
+      <button type="button" data-view="devices" aria-current="page">Devices</button>
+      <button type="button" data-view="events">Events</button>
+      <button type="button" data-view="presence">Presence</button>
+      <button type="button" data-view="system">System</button>
+      <button type="button" data-view="settings">Settings</button>
+    </nav>
+
+    <section id="devices" class="panel" aria-labelledby="devices-title">
+      <div class="panel-heading">
+        <div><h2 id="devices-title">Devices</h2><p id="device-count" class="muted" aria-live="polite"></p></div>
+        <label class="search"><span class="sr-only">Search devices</span><input id="device-search" type="search" placeholder="Search name, MAC, IP, vendor or owner"></label>
+      </div>
+      <div id="device-filters" class="filters" aria-label="Device filters"></div>
+      <div class="table-scroll">
+        <table>
+          <caption class="sr-only">Network devices</caption>
+          <thead><tr>
+            <th scope="col" data-sort="status">Status</th><th scope="col" data-sort="name">Name</th>
+            <th scope="col" data-sort="lastIP">IP address</th><th scope="col" data-sort="mac">MAC address</th>
+            <th scope="col" data-sort="vendor">Vendor</th><th scope="col" data-sort="interface">Interface</th>
+            <th scope="col" data-sort="lastSeen">Last seen</th><th scope="col"><span class="sr-only">Favorite</span></th>
+          </tr></thead>
+          <tbody id="device-rows"></tbody>
+        </table>
+      </div>
+      <p id="device-message" class="panel-message" role="status">Loading devices…</p>
+    </section>
+
+    <section id="events" class="panel" aria-labelledby="events-title" hidden>
+      <div class="panel-heading">
+        <h2 id="events-title">Events</h2>
+        <form id="event-filters" class="toolbar">
+          <label>Type <select id="event-type" name="type"><option value="">All events</option></select></label>
+          <label>MAC <input name="mac" type="search" placeholder="aa:bb:cc:dd:ee:ff"></label>
+          <button type="submit">Filter</button>
+        </form>
+      </div>
+      <div id="event-list"></div>
+    </section>
+
+    <section id="presence" class="panel" aria-labelledby="presence-title" hidden>
+      <div class="panel-heading"><div><h2 id="presence-title">Presence</h2><p class="muted">Last 24 hours</p></div><div id="chart-legend" class="legend"></div></div>
+      <div id="chart" class="chart"></div>
+    </section>
+
+    <section id="system" class="panel" aria-labelledby="system-title" hidden>
+      <div class="panel-heading"><h2 id="system-title">System</h2></div>
+      <div id="system-content"></div>
+    </section>
+
+    <section id="settings" class="panel" aria-labelledby="settings-title" hidden>
+      <div class="panel-heading"><h2 id="settings-title">Settings</h2></div>
+      <p id="settings-message" class="panel-message" role="status"></p>
+      <form id="settings-form" class="settings-form" hidden></form>
+    </section>
+  </main>
+
+  <dialog id="device-drawer" class="drawer" aria-labelledby="drawer-title">
+    <div class="drawer-heading">
+      <div><h2 id="drawer-title">Device details</h2><p id="drawer-meta" class="muted mono"></p></div>
+      <button id="drawer-close" class="icon-button" aria-label="Close device details" type="button" autofocus>×</button>
+    </div>
+    <div id="drawer-content" class="drawer-content"></div>
+  </dialog>
+  <div id="toasts" class="toasts" aria-live="polite" aria-relevant="additions"></div>
+</body>
+</html>
