@@ -111,24 +111,30 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		configPath = fs.String("config", "", "path to local config.json for auto token discovery")
 		jsonOut    = fs.Bool("json", false, "output raw JSON")
 		// command-specific flags
-		statusF  = fs.String("status", "", "filter devices by status (online|offline|down)")
-		queryF   = fs.String("q", "", "search query")
-		newOnly  = fs.Bool("new", false, "only new devices")
-		favOnly  = fs.Bool("favorite", false, "only favorite devices")
-		limitF   = fs.Int("limit", 50, "max items to return")
-		macF     = fs.String("mac", "", "device MAC address")
-		nameF    = fs.String("name", "", "custom device name")
-		ownerF   = fs.String("owner", "", "device owner")
-		typeF    = fs.String("type", "", "device type")
-		ipF      = fs.String("ip", "", "device IP address")
-		commentF = fs.String("comments", "", "device comments")
-		checkF   = fs.Bool("check", false, "trigger an immediate WAN check")
+		statusF      = fs.String("status", "", "filter devices by status (online|offline|down)")
+		queryF       = fs.String("q", "", "search query")
+		newOnly      = fs.Bool("new", false, "filter new devices (devices) or set isNew (device update)")
+		favOnly      = fs.Bool("favorite", false, "filter favorite devices (devices) or set isFavorite (device update)")
+		alertDownF   = fs.Bool("alert-down", false, "alert when device goes down (device update)")
+		alertEventsF = fs.Bool("alert-events", false, "alert on device events (device update)")
+		archivedF    = fs.Bool("archived", false, "archive or unarchive device (device update)")
+		staticIPF    = fs.Bool("static-ip", false, "mark device as having a static IP (device update)")
+		limitF       = fs.Int("limit", 50, "max items to return")
+		macF         = fs.String("mac", "", "device MAC address")
+		nameF        = fs.String("name", "", "custom device name")
+		ownerF       = fs.String("owner", "", "device owner")
+		typeF        = fs.String("type", "", "device type")
+		ipF          = fs.String("ip", "", "device IP address")
+		commentF     = fs.String("comments", "", "device comments")
+		checkF       = fs.Bool("check", false, "trigger an immediate WAN check")
 	)
 
-	if err := fs.Parse(args[1:]); err != nil {
+	rest, err := parseInterleaved(fs, args[1:])
+	if err != nil {
 		return err
 	}
-	rest := fs.Args()
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 	c := newClient(*baseURL, *token, *configPath)
 
 	switch cmd {
@@ -227,17 +233,35 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 				return fmt.Errorf("mac required")
 			}
 			upd := model.DeviceUpdate{}
-			if *nameF != "" {
+			if setFlags["name"] {
 				upd.CustomName = nameF
 			}
-			if *ownerF != "" {
+			if setFlags["owner"] {
 				upd.Owner = ownerF
 			}
-			if *typeF != "" {
+			if setFlags["type"] {
 				upd.Type = typeF
 			}
-			if *commentF != "" {
+			if setFlags["comments"] {
 				upd.Comments = commentF
+			}
+			if setFlags["favorite"] {
+				upd.IsFavorite = favOnly
+			}
+			if setFlags["alert-down"] {
+				upd.AlertDown = alertDownF
+			}
+			if setFlags["alert-events"] {
+				upd.AlertEvents = alertEventsF
+			}
+			if setFlags["archived"] {
+				upd.IsArchived = archivedF
+			}
+			if setFlags["static-ip"] {
+				upd.StaticIP = staticIPF
+			}
+			if setFlags["new"] {
+				upd.IsNew = newOnly
 			}
 			data, _, err := c.do(ctx, http.MethodPatch, "/api/devices/"+url.PathEscape(targetMAC), upd)
 			if err != nil {
@@ -368,6 +392,30 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 }
 
+// parseInterleaved parses flags and positional arguments in any order,
+// stopping flag parsing after a literal "--" terminator.
+func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	rem := args
+	for len(rem) > 0 {
+		if err := fs.Parse(rem); err != nil {
+			return nil, err
+		}
+		tail := fs.Args()
+		if len(tail) == 0 {
+			break
+		}
+		idx := len(rem) - len(tail)
+		if idx > 0 && rem[idx-1] == "--" {
+			pos = append(pos, tail...)
+			break
+		}
+		pos = append(pos, tail[0])
+		rem = tail[1:]
+	}
+	return pos, nil
+}
+
 func writeRaw(w io.Writer, data []byte) error {
 	_, err := w.Write(data)
 	if err == nil && (len(data) == 0 || data[len(data)-1] != '\n') {
@@ -387,6 +435,9 @@ Commands:
   status                    Show fleet stats and scan status
   devices                   List devices (--status, --q, --new, --favorite, --json)
   device <get|add|update|delete> <mac>  Inspect or manage a single device
+                            (update flags: --name, --owner, --type, --comments,
+                             --favorite, --alert-down, --alert-events,
+                             --archived, --static-ip, --new)
   events                    List recent events (--mac, --limit, --json)
   scan                      Trigger an immediate network scan
   wan                       Show WAN IP / connectivity status (--check to refresh)
