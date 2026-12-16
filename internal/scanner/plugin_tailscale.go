@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -9,8 +10,10 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -62,6 +65,76 @@ func trustedTailscalePath(bin string) bool {
 	}
 }
 
+const tailscaleDarwinGroupContainer = "Library/Group Containers/io.tailscale.ipn.macos"
+
+func tailscaleEnv(goos string, baseEnv []string, usersDir string) []string {
+	env := make([]string, 0, len(baseEnv)+2)
+	hasHome := false
+	hasBeCLI := false
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "HOME=") && len(kv) > len("HOME=") {
+			hasHome = true
+		}
+		if strings.HasPrefix(kv, "TAILSCALE_BE_CLI=") {
+			hasBeCLI = true
+			env = append(env, "TAILSCALE_BE_CLI=1")
+			continue
+		}
+		env = append(env, kv)
+	}
+	if !hasBeCLI {
+		env = append(env, "TAILSCALE_BE_CLI=1")
+	}
+	if goos == "darwin" && !hasHome {
+		if home := discoverDarwinTailscaleHome(usersDir); home != "" {
+			env = append(env, "HOME="+home)
+		}
+	}
+	return env
+}
+
+// discoverDarwinTailscaleHome finds a macOS user home containing Tailscale's
+// App Group container when running headless as root (e.g. LaunchDaemon with no HOME).
+func discoverDarwinTailscaleHome(usersDir string) string {
+	// 1. Prefer the active console user if they have a Tailscale group container.
+	if fi, err := os.Stat("/dev/console"); err == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
+			if u, err := user.LookupId(strconv.FormatUint(uint64(st.Uid), 10)); err == nil && u.HomeDir != "" {
+				if _, err := os.Stat(filepath.Join(u.HomeDir, tailscaleDarwinGroupContainer)); err == nil {
+					return u.HomeDir
+				}
+			}
+		}
+	}
+	// 2. Fall back to scanning /Users/* (works on headless Mac minis with no GUI login).
+	if usersDir == "" {
+		usersDir = "/Users"
+	}
+	entries, err := os.ReadDir(usersDir)
+	if err != nil {
+		return ""
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || entry.Name() == "Shared" {
+			continue
+		}
+		candidate := filepath.Join(usersDir, entry.Name())
+		if _, err := os.Stat(filepath.Join(candidate, tailscaleDarwinGroupContainer)); err == nil {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func truncateSnippet(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 160 {
+		return s[:160] + "..."
+	}
+	return s
+}
+
 func FetchTailscalePeers(ctx context.Context, cfg config.Config) ([]model.Observation, error) {
 	bin, err := tailscaleBinary(cfg.TailscaleCLIPath)
 	if err != nil {
@@ -70,9 +143,18 @@ func FetchTailscalePeers(ctx context.Context, cfg config.Config) ([]model.Observ
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "status", "--json")
+	cmd.Env = tailscaleEnv(runtime.GOOS, os.Environ(), "/Users")
 	cmd.WaitDelay = 250 * time.Millisecond
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	raw, err := cmd.Output()
 	if err != nil {
+		if msg := truncateSnippet(stderr.Bytes()); msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
+		if msg := truncateSnippet(raw); msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
 		return nil, err
 	}
 	return ParseTailscaleStatus(raw, time.Now())
@@ -91,6 +173,9 @@ func ParseTailscaleStatus(raw []byte, now time.Time) ([]model.Observation, error
 		Peer         map[string]tailscalePeer
 	}
 	if err := json.Unmarshal(raw, &status); err != nil {
+		if snippet := truncateSnippet(raw); snippet != "" {
+			return nil, fmt.Errorf("%w (output: %q)", err, snippet)
+		}
 		return nil, err
 	}
 	if status.BackendState != "" && status.BackendState != "Running" {

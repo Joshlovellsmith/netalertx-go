@@ -1,6 +1,9 @@
 package scanner
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,5 +34,36 @@ func TestParseTailscaleStatus(t *testing.T) {
 		if _, err := ParseTailscaleStatus([]byte(bad), now); err == nil {
 			t.Fatal(bad)
 		}
+	}
+	// Non-JSON output (e.g. macOS Tailscale.app GUI fallback) must include output snippet in error.
+	const guiMsg = "The Tailscale GUI failed to start: Cannot run Tailscale GUI. Another instance is already running."
+	_, err = ParseTailscaleStatus([]byte(guiMsg), now)
+	if err == nil || !strings.Contains(err.Error(), "The Tailscale GUI failed to start") {
+		t.Fatalf("expected error containing CLI output snippet, got %v", err)
+	}
+}
+
+func TestTailscaleEnv_SetsBeCLIAndDarwinHome(t *testing.T) {
+	fakeUsers := t.TempDir()
+	adminHome := filepath.Join(fakeUsers, "admin")
+	if err := os.MkdirAll(filepath.Join(adminHome, tailscaleDarwinGroupContainer), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	env := tailscaleEnv("darwin", []string{"PATH=/usr/bin:/bin"}, fakeUsers)
+	if !slices.Contains(env, "TAILSCALE_BE_CLI=1") {
+		t.Fatalf("expected TAILSCALE_BE_CLI=1 in env, got %v", env)
+	}
+	if !slices.Contains(env, "HOME="+adminHome) {
+		t.Fatalf("expected HOME=%s in env, got %v", adminHome, env)
+	}
+
+	// Existing non-empty HOME must be preserved, and TAILSCALE_BE_CLI=0 overridden to 1.
+	env2 := tailscaleEnv("darwin", []string{"HOME=/Users/custom", "TAILSCALE_BE_CLI=0"}, fakeUsers)
+	if !slices.Contains(env2, "HOME=/Users/custom") || !slices.Contains(env2, "TAILSCALE_BE_CLI=1") {
+		t.Fatalf("unexpected env2: %v", env2)
+	}
+	if slices.Contains(env2, "TAILSCALE_BE_CLI=0") {
+		t.Fatalf("TAILSCALE_BE_CLI=0 should be overridden: %v", env2)
 	}
 }
