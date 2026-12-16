@@ -18,4 +18,4 @@
 - **Documentation**: `README.md` (benchmarks, architecture, Mermaid state machine, quick start), `docs/DEPLOYMENT_MACOS.md` (macOS LaunchDaemon install/LAN/rollback/migration runbook), `docs/AGENT_MCP.md` (CLI + 13-tool MCP server reference).
 
 ## Next Steps
-- Deploy clean `bin/netalertx-darwin-arm64` to Mac mini (`joshuas-mac-mini-5`) via `./packaging/macos/install-macos.sh` and configure AsusWRT / AdGuard Home / Tailscale in Settings.
+- Deploy clean `bin/netalertx-darwin-arm64` to an Apple Silicon Mac via `./packaging/macos/install-macos.sh` and configure AsusWRT / AdGuard Home / Tailscale in Settings.
