@@ -119,8 +119,8 @@ See [docs/AGENT_MCP.md](docs/AGENT_MCP.md) for MCP client setup and full CLI/too
 ## Security Defaults
 
 - **Loopback by default**: Listens on `127.0.0.1:20211` until you explicitly configure `listenAddr: "0.0.0.0"` and a `password`.
-- **Session & API auth**: Constant-time password login (`POST /api/login`, rate-limited at 10 failures/5m) issuing HMAC-signed `HttpOnly; SameSite=Strict` cookies, plus `Authorization: Bearer <apiToken>` for scripts/MCP.
-- **Browser & secret defenses**: `Origin`/`Sec-Fetch-Site` + `Content-Type: application/json` CSRF enforcement, CSP + `X-Frame-Options: DENY` + `nosniff`, write-only secrets in `/api/config`, `0600` config & SQLite permissions, and system-only `LaunchDaemon` `PATH` with absolute Darwin system binary paths.
+- **Session & API auth**: Constant-time password login (`POST /api/login`, rate-limited at 10 failures/5m) issuing HMAC-signed `HttpOnly; SameSite=Strict` cookies, `Authorization: Bearer <apiToken>` for full API/MCP access, and optional `readOnlyToken` (or `NETALERTX_READONLY_TOKEN`) scoped strictly to `GET` endpoints (excluding `/api/backup/db`).
+- **Browser & secret defenses**: `Origin`/`Sec-Fetch-Site` + `Content-Type: application/json` CSRF enforcement, CSP + `X-Frame-Options: DENY` + `nosniff`, write-only secrets in `/api/config` (auto-cleared if their target URL changes without a new secret), `0600` config & SQLite permissions, and system-only `LaunchDaemon` `PATH` with absolute Darwin system binary paths.
 
 ---
 

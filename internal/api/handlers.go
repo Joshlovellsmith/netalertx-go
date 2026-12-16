@@ -263,11 +263,13 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 type configView struct {
 	config.Config
 	APIToken           string `json:"apiToken,omitempty"`
+	ReadOnlyToken      string `json:"readOnlyToken,omitempty"`
 	Password           string `json:"password,omitempty"`
 	WebhookAuth        string `json:"webhookAuth,omitempty"`
 	NtfyToken          string `json:"ntfyToken,omitempty"`
 	AsusPassword       string `json:"asusPassword,omitempty"`
 	AdGuardPassword    string `json:"adguardPassword,omitempty"`
+	HasReadOnlyToken   bool   `json:"hasReadOnlyToken"`
 	HasPassword        bool   `json:"hasPassword"`
 	HasWebhookAuth     bool   `json:"hasWebhookAuth"`
 	HasNtfyToken       bool   `json:"hasNtfyToken"`
@@ -278,14 +280,15 @@ type configView struct {
 // publicConfig returns c with every secret redacted and replaced by a presence flag.
 func publicConfig(c config.Config) configView {
 	v := configView{
-		HasPassword:    c.Password != "",
-		HasWebhookAuth: c.WebhookAuth != "",
-		HasNtfyToken:   c.NtfyToken != "",
+		HasReadOnlyToken: c.ReadOnlyToken != "",
+		HasPassword:      c.Password != "",
+		HasWebhookAuth:   c.WebhookAuth != "",
+		HasNtfyToken:     c.NtfyToken != "",
 
 		HasAsusPassword:    c.AsusPassword != "",
 		HasAdGuardPassword: c.AdGuardPassword != "",
 	}
-	c.APIToken, c.Password, c.WebhookAuth, c.NtfyToken = "", "", "", ""
+	c.APIToken, c.ReadOnlyToken, c.Password, c.WebhookAuth, c.NtfyToken = "", "", "", "", ""
 	c.AsusPassword, c.AdGuardPassword = "", ""
 	v.Config = c
 	return v
@@ -346,13 +349,15 @@ func validHTTPURL(s string) bool {
 }
 
 // updatedSecret applies a write-only secret update: clear removes it, a non-empty incoming value replaces it,
-// and a blank one keeps the stored value. Passwords are not trimmed, since whitespace can be significant.
-func updatedSecret(stored, incoming string, clear bool) string {
+// a changed target URL clears it when no new secret is supplied, and otherwise a blank input keeps the stored value.
+func updatedSecret(stored, incoming string, clear, urlChanged bool) string {
 	switch {
 	case clear:
 		return ""
 	case incoming != "":
 		return incoming
+	case urlChanged:
+		return ""
 	default:
 		return stored
 	}
@@ -402,31 +407,27 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		c.NotifyNewDevice = incoming.NotifyNewDevice
 		c.NotifyDeviceDown = incoming.NotifyDeviceDown
 		c.NotifyIPChange = incoming.NotifyIPChange
+		webhookURLChanged := strings.TrimSpace(c.WebhookURL) != incoming.WebhookURL
+		ntfyURLChanged := strings.TrimSpace(c.NtfyURL) != incoming.NtfyURL
 		c.WebhookURL = incoming.WebhookURL
 		c.NtfyURL = incoming.NtfyURL
 		c.NtfyTopic = strings.TrimSpace(incoming.NtfyTopic)
-		// Secrets are write-only: blank keeps the stored value, the clear flag removes it.
-		if v := strings.TrimSpace(incoming.WebhookAuth); v != "" {
-			c.WebhookAuth = v
-		} else if incoming.ClearWebhookAuth {
-			c.WebhookAuth = ""
-		}
-		if v := strings.TrimSpace(incoming.NtfyToken); v != "" {
-			c.NtfyToken = v
-		} else if incoming.ClearNtfyToken {
-			c.NtfyToken = ""
-		}
+		// Secrets are write-only: blank keeps the stored value unless the target URL changed or clear is set.
+		c.WebhookAuth = updatedSecret(c.WebhookAuth, strings.TrimSpace(incoming.WebhookAuth), incoming.ClearWebhookAuth, webhookURLChanged)
+		c.NtfyToken = updatedSecret(c.NtfyToken, strings.TrimSpace(incoming.NtfyToken), incoming.ClearNtfyToken, ntfyURLChanged)
 		c.MacOSNotify = incoming.MacOSNotify
 		c.AsusEnabled = incoming.AsusEnabled
+		asusURLChanged := strings.TrimSpace(c.AsusURL) != incoming.AsusURL
 		c.AsusURL = incoming.AsusURL
 		c.AsusUsername = strings.TrimSpace(incoming.AsusUsername)
 		c.AsusInsecureTLS = incoming.AsusInsecureTLS
-		c.AsusPassword = updatedSecret(c.AsusPassword, incoming.AsusPassword, incoming.ClearAsusPassword)
+		c.AsusPassword = updatedSecret(c.AsusPassword, incoming.AsusPassword, incoming.ClearAsusPassword, asusURLChanged)
 		c.AdGuardEnabled = incoming.AdGuardEnabled
+		adguardURLChanged := strings.TrimSpace(c.AdGuardURL) != incoming.AdGuardURL
 		c.AdGuardURL = incoming.AdGuardURL
 		c.AdGuardUsername = strings.TrimSpace(incoming.AdGuardUsername)
 		c.AdGuardInsecureTLS = incoming.AdGuardInsecureTLS
-		c.AdGuardPassword = updatedSecret(c.AdGuardPassword, incoming.AdGuardPassword, incoming.ClearAdGuardPassword)
+		c.AdGuardPassword = updatedSecret(c.AdGuardPassword, incoming.AdGuardPassword, incoming.ClearAdGuardPassword, adguardURLChanged)
 		c.TailscaleEnabled = incoming.TailscaleEnabled
 		c.TailscaleCLIPath = strings.TrimSpace(incoming.TailscaleCLIPath)
 	})

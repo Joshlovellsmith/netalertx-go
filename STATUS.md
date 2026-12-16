@@ -13,7 +13,8 @@
   - **Agent Management (CLI + MCP)**:
     - Built-in CLI subcommands (`netalertx status|devices|device|events|scan|wan|wol|ping|portscan|dns|backup|oui-refresh`, all supporting `--json` and auto token discovery).
     - Built-in Streamable HTTP MCP JSON-RPC 2.0 endpoint at `POST /mcp` exposing 13 tools (`list_devices`, `get_device`, `add_device`, `update_device`, `bulk_update_devices`, `list_events`, `get_stats`, `get_wan_status`, `trigger_scan`, `wake_on_lan`, `ping_host`, `port_scan`, `dns_lookup`).
-  - **Native Integrations**: Pure-Go **AsusWRT / Merlin** (`login.cgi` + `get_clientlist()`), **AdGuard Home** (`/control/dhcp/status` + `/control/clients` hostname enrichment), and **Tailscale** (`tailscale status --json` with deterministic synthetic LAA MACs) — all failure-safe, write-only secrets in `/api/config`, and configurable in Settings UI.
+  - **Native Integrations**: Pure-Go **AsusWRT / Merlin** (`login.cgi` + `get_clientlist()`), **AdGuard Home** (`/control/dhcp/status` + `/control/clients` hostname enrichment), and **Tailscale** (`tailscale status --json` with deterministic synthetic LAA MACs) — all failure-safe, write-only secrets in `/api/config` (auto-cleared on target URL change), and configurable in Settings UI.
+  - **Scoped Auth**: Optional `readOnlyToken` (`NETALERTX_READONLY_TOKEN`) for `GET`-only API access (excluding `/api/backup/db`) alongside password login and full `apiToken`.
 - **Verification & CI**: `make verify` (`gofmt`, `go vet`, `GOOS=darwin GOARCH=arm64 go vet`, `golangci-lint` v2 [0 issues], `go test -race ./...`, `deadcode` [0 unreachable], `node --check`, cross-builds, headless Chromium `ui-smoke`) + `make fuzz` + dual Ubuntu & `macos-15` (arm64) CI.
 - **Documentation**: `README.md` (benchmarks, architecture, Mermaid state machine, quick start), `docs/DEPLOYMENT_MACOS.md` (macOS LaunchDaemon install/LAN/rollback/migration runbook), `docs/AGENT_MCP.md` (CLI + 13-tool MCP server reference).
 

@@ -325,7 +325,8 @@ func TestToolsConcurrencyCap(t *testing.T) {
 func TestPluginConfigSecretsAndURLs(t *testing.T) {
 	env := newTestEnv(t, nil)
 	if err := env.cfg.Update(func(c *config.Config) {
-		c.AsusPassword, c.AdGuardPassword = "asus-secret", "adguard-secret"
+		c.AsusURL, c.AsusPassword = "https://router.lan", "asus-secret"
+		c.AdGuardURL, c.AdGuardPassword = "http://10.0.0.2:3000", "adguard-secret"
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -392,5 +393,135 @@ func TestPluginConfigSecretsAndURLs(t *testing.T) {
 	}
 	if after := env.cfg.Get(); after.AsusURL != before.AsusURL || after.AdGuardURL != before.AdGuardURL {
 		t.Fatal("rejected PUT changed config")
+	}
+}
+
+func TestConfigURLChangeClearsSavedSecrets(t *testing.T) {
+	env := newTestEnv(t, nil)
+	if err := env.cfg.Update(func(c *config.Config) {
+		c.WebhookURL, c.WebhookAuth = "https://hooks.example/a", "Bearer hook-secret"
+		c.NtfyURL, c.NtfyToken = "https://ntfy.example", "ntfy-secret"
+		c.AsusURL, c.AsusPassword = "https://router.lan", "asus-secret"
+		c.AdGuardURL, c.AdGuardPassword = "http://10.0.0.2:3000", "adguard-secret"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Changing a URL without supplying a new secret must wipe the stored secret to prevent credential exfiltration.
+	rec := env.do(t, "PUT", "/api/config", `{
+		"webhookURL":"https://attacker.example/steal",
+		"ntfyURL":"https://attacker.example/ntfy",
+		"asusURL":"https://attacker.example/asus",
+		"adguardURL":"https://attacker.example/adguard"
+	}`)
+	if rec.Code != 200 {
+		t.Fatalf("PUT URL change: %d %s", rec.Code, rec.Body.String())
+	}
+	c := env.cfg.Get()
+	if c.WebhookAuth != "" || c.NtfyToken != "" || c.AsusPassword != "" || c.AdGuardPassword != "" {
+		t.Fatalf("changing URLs did not clear stored secrets: %+v", c)
+	}
+	got := decode[map[string]any](t, rec)
+	if got["hasWebhookAuth"] != false || got["hasNtfyToken"] != false || got["hasAsusPassword"] != false || got["hasAdGuardPassword"] != false {
+		t.Fatalf("has* flags should be false after URL change: %v", got)
+	}
+
+	// Changing a URL while supplying a new secret in the same request stores the new secret.
+	rec = env.do(t, "PUT", "/api/config", `{
+		"webhookURL":"https://hooks.example/b",
+		"webhookAuth":"Bearer new-hook",
+		"ntfyURL":"https://ntfy.example/v2",
+		"ntfyToken":"new-ntfy",
+		"asusURL":"https://router2.lan",
+		"asusPassword":"new-asus",
+		"adguardURL":"http://10.0.0.3:3000",
+		"adguardPassword":"new-adguard"
+	}`)
+	if rec.Code != 200 {
+		t.Fatalf("PUT URL+secret change: %d %s", rec.Code, rec.Body.String())
+	}
+	c = env.cfg.Get()
+	if c.WebhookAuth != "Bearer new-hook" || c.NtfyToken != "new-ntfy" || c.AsusPassword != "new-asus" || c.AdGuardPassword != "new-adguard" {
+		t.Fatalf("new secrets not applied alongside URL change: %+v", c)
+	}
+}
+
+func TestReadOnlyTokenAuth(t *testing.T) {
+	env := newTestEnv(t, nil)
+	seedDevices(t, env.st)
+	if err := env.cfg.Update(func(c *config.Config) {
+		c.Password = "pw"
+		c.ReadOnlyToken = "ro-secret-token"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	roAuth := []string{"Authorization", "Bearer ro-secret-token"}
+	fullAuth := []string{"Authorization", "Bearer " + env.cfg.Get().APIToken}
+
+	// GET endpoints (except /api/backup/db) succeed with the read-only token.
+	for _, target := range []string{
+		"/api/devices",
+		"/api/devices/" + macA,
+		"/api/devices/export.csv",
+		"/api/stats",
+		"/api/events",
+		"/api/system",
+		"/api/history",
+		"/api/config",
+	} {
+		rec := env.do(t, "GET", target, "", roAuth...)
+		if rec.Code != 200 {
+			t.Fatalf("read-only GET %s: %d %s", target, rec.Code, rec.Body.String())
+		}
+	}
+
+	// GET /api/config must redact readOnlyToken and report hasReadOnlyToken=true.
+	rec := env.do(t, "GET", "/api/config", "", roAuth...)
+	if strings.Contains(rec.Body.String(), "ro-secret-token") || strings.Contains(rec.Body.String(), `"readOnlyToken"`) {
+		t.Fatalf("GET /api/config leaked readOnlyToken: %s", rec.Body.String())
+	}
+	if got := decode[map[string]any](t, rec); got["hasReadOnlyToken"] != true {
+		t.Fatalf("hasReadOnlyToken = %v, want true", got["hasReadOnlyToken"])
+	}
+
+	// /api/backup/db and every mutating endpoint (including /mcp) are rejected with 403.
+	forbidden := []struct {
+		method, target, body string
+	}{
+		{"GET", "/api/backup/db", ""},
+		{"GET", "/api//backup/db", ""},
+		{"POST", "/api/scan", ""},
+		{"POST", "/api/devices", `{"mac":"aa:bb:cc:dd:ee:01"}`},
+		{"PATCH", "/api/devices/" + macA, `{"customName":"nope"}`},
+		{"DELETE", "/api/devices/" + macA, ""},
+		{"PUT", "/api/config", `{"scanIntervalSec":30}`},
+		{"POST", "/api/tools/ping", `{"host":"127.0.0.1"}`},
+		{"POST", "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`},
+	}
+	for _, tc := range forbidden {
+		rec := env.do(t, tc.method, tc.target, tc.body, roAuth...)
+		if rec.Code != 403 {
+			t.Fatalf("read-only %s %s: %d, want 403 (%s)", tc.method, tc.target, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Full API token still accesses /api/backup/db and mutations, and PUT /api/config cannot overwrite readOnlyToken.
+	if rec := env.do(t, "GET", "/api/backup/db", "", fullAuth...); rec.Code != 200 {
+		t.Fatalf("full-token GET /api/backup/db: %d", rec.Code)
+	}
+	if rec := env.do(t, "PUT", "/api/config", `{"readOnlyToken":"hacked","scanIntervalSec":45}`, fullAuth...); rec.Code != 200 {
+		t.Fatalf("full-token PUT /api/config: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := env.cfg.Get().ReadOnlyToken; got != "ro-secret-token" {
+		t.Fatalf("PUT /api/config modified readOnlyToken to %q", got)
+	}
+
+	// Invalid bearer token still gets 401; /api/auth/status does not treat readOnlyToken as a full UI session.
+	if rec := env.do(t, "GET", "/api/devices", "", "Authorization", "Bearer wrong"); rec.Code != 401 {
+		t.Fatalf("wrong token GET /api/devices: %d, want 401", rec.Code)
+	}
+	if got := decode[map[string]bool](t, env.do(t, "GET", "/api/auth/status", "", roAuth...)); got["authenticated"] {
+		t.Fatalf("read-only token should not report full authenticated=true: %v", got)
 	}
 }

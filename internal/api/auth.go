@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,19 @@ var publicAPIPaths = map[string]bool{
 	"/api/auth/status": true,
 	"/api/login":       true,
 	"/api/logout":      true,
+}
+
+// readOnlyBlockedPaths are GET endpoints that a read-only bearer token may not access.
+var readOnlyBlockedPaths = map[string]bool{
+	"/api/backup/db": true,
+}
+
+// readOnlyAllowed reports whether a read-only bearer token may access r.
+func readOnlyAllowed(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	return !readOnlyBlockedPaths[path.Clean(r.URL.Path)]
 }
 
 // sessionMAC returns the hex HMAC-SHA256 of a session expiring at exp, keyed by the API token and bound to the

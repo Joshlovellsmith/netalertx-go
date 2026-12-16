@@ -15,10 +15,11 @@ import (
 // Config holds all runtime settings for NetAlertX-Go.
 type Config struct {
 	// Server
-	ListenAddr string `json:"listenAddr"`
-	Port       int    `json:"port"`
-	APIToken   string `json:"apiToken"`
-	Password   string `json:"password,omitempty"`
+	ListenAddr    string `json:"listenAddr"`
+	Port          int    `json:"port"`
+	APIToken      string `json:"apiToken"`
+	ReadOnlyToken string `json:"readOnlyToken,omitempty"`
+	Password      string `json:"password,omitempty"`
 
 	// Storage paths
 	DataDir string `json:"dataDir"`
@@ -257,6 +258,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := os.Getenv("NETALERTX_TOKEN"); v != "" {
 		cfg.APIToken = v
+	}
+	if v := os.Getenv("NETALERTX_READONLY_TOKEN"); v != "" {
+		cfg.ReadOnlyToken = v
 	}
 }
 

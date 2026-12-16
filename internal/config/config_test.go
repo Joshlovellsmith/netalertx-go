@@ -12,7 +12,7 @@ import (
 // isolateEnv clears every NETALERTX_* override and points HOME at a temp dir so tests never touch real user data.
 func isolateEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{"NETALERTX_PORT", "NETALERTX_LISTEN", "NETALERTX_DATA", "NETALERTX_DB", "NETALERTX_TOKEN"} {
+	for _, k := range []string{"NETALERTX_PORT", "NETALERTX_LISTEN", "NETALERTX_DATA", "NETALERTX_DB", "NETALERTX_TOKEN", "NETALERTX_READONLY_TOKEN"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("HOME", t.TempDir())
@@ -155,13 +155,14 @@ func TestEnvOverrides(t *testing.T) {
 	t.Setenv("NETALERTX_LISTEN", "127.0.0.1")
 	t.Setenv("NETALERTX_DATA", dataDir)
 	t.Setenv("NETALERTX_TOKEN", "env-token")
+	t.Setenv("NETALERTX_READONLY_TOKEN", "env-ro-token")
 
 	m, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := m.Get()
-	if c.Port != 8080 || c.ListenAddr != "127.0.0.1" || c.APIToken != "env-token" {
+	if c.Port != 8080 || c.ListenAddr != "127.0.0.1" || c.APIToken != "env-token" || c.ReadOnlyToken != "env-ro-token" {
 		t.Fatalf("env overrides not applied: %+v", c)
 	}
 	if c.DataDir != dataDir || c.DBPath != filepath.Join(dataDir, "netalertx.db") || c.LogDir != filepath.Join(dataDir, "logs") {

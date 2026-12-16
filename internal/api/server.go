@@ -133,9 +133,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" {
 		cfg := s.cfgMgr.Get()
 		bearer := bearerMatches(r, cfg.APIToken)
+		roBearer := !bearer && bearerMatches(r, cfg.ReadOnlyToken)
 		if cfg.Password != "" && !publicAPIPaths[r.URL.Path] && !bearer && !sessionValid(r, cfg, time.Now()) {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
-			return
+			if roBearer {
+				if !readOnlyAllowed(r) {
+					writeError(w, http.StatusForbidden, "read-only token cannot access this endpoint")
+					return
+				}
+			} else {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
 		}
 		// A browser cannot attach the bearer header cross-origin, so token clients skip the CSRF checks.
 		if isMutating(r.Method) && !bearer {

@@ -40,6 +40,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T, static fs.FS) *testEnv {
 	t.Helper()
 	t.Setenv("NETALERTX_TOKEN", "")
+	t.Setenv("NETALERTX_READONLY_TOKEN", "")
 	t.Setenv("NETALERTX_DATA", t.TempDir())
 	dir := t.TempDir()
 	cfgMgr, err := config.Load(filepath.Join(dir, "config.json"))

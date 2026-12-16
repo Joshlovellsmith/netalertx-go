@@ -47,7 +47,7 @@ netalertx oui-refresh
 
 NetAlertX-Go exposes a standard **MCP JSON-RPC 2.0** endpoint at `POST /mcp` (protocol version `2025-03-26`).
 
-- **Authentication**: When `password` is set in `config.json`, send `Authorization: Bearer <apiToken>` (find `apiToken` in your `config.json`). When running on loopback without a password, no header is required.
+- **Authentication**: When `password` is set in `config.json`, send `Authorization: Bearer <apiToken>` (find `apiToken` in your `config.json`) for full read/write access (including `POST /mcp`). For read-only monitoring scripts or nightly review agents, you can set an optional `readOnlyToken` in `config.json` (or `NETALERTX_READONLY_TOKEN`); `Authorization: Bearer <readOnlyToken>` is allowed only on `GET` endpoints (excluding `/api/backup/db`) and returns `403` on writes, `/api/backup/db`, and `/mcp`. When running on loopback without a password, no header is required.
 
 ### Example Client Configuration
 
