@@ -26,7 +26,7 @@ check_forbidden_files() {
 
 if ! command -v gitleaks >/dev/null 2>&1; then
   printf 'ERROR: gitleaks is not installed.\n' >&2
-  printf 'Install it via: brew install gitleaks (macOS) or go install github.com/gitleaks/gitleaks/v8@latest\n' >&2
+  printf 'Install it via: brew install gitleaks (macOS) or go install github.com/zricethezav/gitleaks/v8@latest\n' >&2
   exit 1
 fi
 

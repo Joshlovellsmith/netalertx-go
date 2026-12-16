@@ -43,7 +43,7 @@ jobs:
         with:
           go-version: '1.27.x'
       - name: Install gitleaks
-        run: go install github.com/gitleaks/gitleaks/v8@v8.30.1
+        run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
       - name: Check for secrets and PII
         run: ./scripts/check-secrets-pii.sh --all
 
